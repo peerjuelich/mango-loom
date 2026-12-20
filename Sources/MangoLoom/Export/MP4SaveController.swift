@@ -16,6 +16,8 @@ final class MP4SaveController: ObservableObject {
     @Published private(set) var phases: [URL: Phase] = [:]
     private var tasks: [URL: Task<Void, Never>] = [:]
 
+    var isExporting: Bool { !tasks.isEmpty }
+
     func phase(for recording: URL) -> Phase { phases[recording] ?? .idle }
 
     func saveAsMP4(_ recording: URL) {

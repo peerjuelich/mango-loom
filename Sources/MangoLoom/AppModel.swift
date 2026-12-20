@@ -54,6 +54,10 @@ enum CaptureMode: String, CaseIterable, Identifiable {
 struct CaptureRegion: Equatable {
     let displayID: CGDirectDisplayID
     let rect: CGRect
+    func fits(display: CGDirectDisplayID, width: Int, height: Int) -> Bool {
+        displayID == display && rect.width >= 16 && rect.height >= 16 &&
+            CGRect(x: 0, y: 0, width: width, height: height).contains(rect)
+    }
     var label: String { "\(Int(rect.width)) × \(Int(rect.height))" }
 }
 
@@ -130,6 +134,10 @@ final class AppModel: ObservableObject {
     /// Record a clean screen + separate camera so the bubble can be repositioned
     /// in the editor afterwards (single take, no pause).
     @Published var editableMode = false
+    @Published var isEditableSession = false
+    var shouldRecordEditable: Bool {
+        editableMode && !meetingMode && bubbleEnabled && !selectedCameraID.isEmpty && !cameraAccessDenied
+    }
 
     // Presenter / teleprompter: the camera fills the screen (talking-head), a hidden
     // teleprompter scrolls the script (never recorded), and you can flip to showing

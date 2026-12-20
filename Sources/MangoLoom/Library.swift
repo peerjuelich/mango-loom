@@ -92,6 +92,9 @@ final class LibraryModel: ObservableObject {
                 return Recording(url: url, date: d)
             }
             .sorted { $0.date > $1.date }
+        if !recordings.contains(where: { $0.url == selectedURL }) {
+            selectedURL = recordings.first?.url
+        }
         projects = Projects.all()
         // Prune caches for files deleted outside the app, or they grow forever.
         let valid = Set(recordings.map(\.url) + projects.map(\.screenURL))

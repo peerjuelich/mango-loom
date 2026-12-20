@@ -26,7 +26,7 @@ final class AreaSelectorView: NSView {
         selection = NSRect(x: min(anchor.x, p.x),
                            y: min(anchor.y, p.y),
                            width: abs(p.x - anchor.x),
-                           height: abs(p.y - anchor.y))
+                           height: abs(p.y - anchor.y)).intersection(bounds)
         needsDisplay = true
     }
 

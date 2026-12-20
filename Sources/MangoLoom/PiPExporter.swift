@@ -53,7 +53,7 @@ enum BubbleTrack {
 final class PiPInstruction: NSObject, AVVideoCompositionInstructionProtocol {
     var timeRange: CMTimeRange
     var enablePostProcessing = false
-    var containsTweening = false
+    var containsTweening = true
     var requiredSourceTrackIDs: [NSValue]?
     var passthroughTrackID: CMPersistentTrackID = kCMPersistentTrackID_Invalid
 
@@ -133,15 +133,12 @@ final class PiPCompositor: NSObject, AVVideoCompositing {
         // move crop origin to (0,0)
         img = img.transformed(by: CGAffineTransform(translationX: -cropX, y: -cropY))
 
-        // circular mask centered in the d×d square
-        let r = (d / 2) * (layout.cornerRatio >= 0.5 ? 1.0 : 1.0)
-        let mask = CIFilter(name: "CIRadialGradient", parameters: [
-            "inputCenter": CIVector(x: d / 2, y: d / 2),
-            "inputRadius0": r - 1.5,
-            "inputRadius1": r,
-            "inputColor0": CIColor.white,
-            "inputColor1": CIColor.clear
-        ])!.outputImage!.cropped(to: CGRect(x: 0, y: 0, width: d, height: d))
+        let bounds = CGRect(x: 0, y: 0, width: d, height: d)
+        guard let mask = CIFilter(name: "CIRoundedRectangleGenerator", parameters: [
+            "inputExtent": CIVector(cgRect: bounds),
+            "inputRadius": d * min(0.5, max(0, layout.cornerRatio)),
+            "inputColor": CIColor.white
+        ])?.outputImage?.cropped(to: bounds) else { return CIImage.empty() }
 
         let circ = CIFilter(name: "CIBlendWithAlphaMask", parameters: [
             kCIInputImageKey: img,
@@ -169,7 +166,7 @@ enum PiPExporter {
         }
         let screenDur = try await screenAsset.load(.duration)
         let cameraDur = try await cameraAsset.load(.duration)
-        let dur = min(screenDur, cameraDur)
+        let dur = screenDur
         let range = CMTimeRange(start: .zero, duration: dur)
 
         let screenTrack = comp.addMutableTrack(withMediaType: .video, preferredTrackID: 1)!
@@ -177,10 +174,8 @@ enum PiPExporter {
         try screenTrack.insertTimeRange(range, of: screenV, at: .zero)
         try cameraTrack.insertTimeRange(CMTimeRange(start: .zero, duration: min(dur, cameraDur)), of: cameraV, at: .zero)
 
-        if let screenA = try await screenAsset.loadTracks(withMediaType: .audio).first {
-            let at = comp.addMutableTrack(withMediaType: .audio, preferredTrackID: 3)!
-            try? at.insertTimeRange(range, of: screenA, at: .zero)
-        }
+        var audio = RecordingAudio()
+        try await audio.append(screenAsset, range: range, to: comp, at: .zero)
 
         let outSize = try await screenV.load(.naturalSize)
         let videoComp = AVMutableVideoComposition()
@@ -194,11 +189,17 @@ enum PiPExporter {
                                                     ? [Keyframe(t: 0, layout: .defaultBottomRight)]
                                                     : keyframes.sorted { $0.t < $1.t })]
 
-        try? FileManager.default.removeItem(at: output)
+        guard !FileManager.default.fileExists(atPath: output.path) else {
+            throw CocoaError(.fileWriteFileExists)
+        }
+        let temp = output.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).mov")
+        defer { try? FileManager.default.removeItem(at: temp) }
         guard let export = AVAssetExportSession(asset: comp, presetName: AVAssetExportPresetHighestQuality) else {
             throw NSError(domain: "PiP", code: -3)
         }
         export.videoComposition = videoComp
-        try await export.export(to: output, as: .mov)
+        try await export.export(to: temp, as: .mov)
+        try Task.checkCancellation()
+        try FileManager.default.moveItem(at: temp, to: output)
     }
 }

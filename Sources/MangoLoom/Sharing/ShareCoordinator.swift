@@ -100,7 +100,7 @@ final class ShareCoordinator: ObservableObject {
         guard let r = record(for: recording) else { return .idle }
         switch r.status {
         case .ready:
-            if let s = r.url, let u = URL(string: s), (r.expiresDate ?? .distantFuture) > Date() { return .ready(u) }
+            if let s = r.url, let u = ShareServerAddress.watchURL(s), (r.expiresDate ?? .distantPast) > Date() { return .ready(u) }
             return .idle
         case .failed, .preparing, .uploading:
             return .failed(r.lastError ?? "The last upload didn't finish. Retry to continue where it stopped.")
@@ -171,10 +171,8 @@ final class ShareCoordinator: ObservableObject {
         if let existing = record(for: recording),
            existing.status != .revoked, existing.status != .expired {
             rec = existing
-            if rec.status == .ready, let s = rec.url, URL(string: s) != nil, (rec.expiresDate ?? .distantFuture) > Date() {
-                copyToClipboard(s)
-                phases[recording] = nil
-                lastMessage = "Link copied. Anyone with the link can watch."
+            if case .ready = phase(for: recording) {
+                copyLink(for: recording)
                 return
             }
         } else {
@@ -224,6 +222,8 @@ final class ShareCoordinator: ObservableObject {
                 video = try await api.createVideo(token: token, clientRef: rec.clientRef, title: title, sizeBytes: size,
                                                   durationSeconds: duration, restart: false)
             }
+            guard video.clientRef == rec.clientRef, !video.id.isEmpty,
+                  video.status == "ready" || video.status == "uploading" else { throw ShareError.invalidResponse }
             rec.videoID = video.id
             rec.url = video.url
             rec.status = .uploading
@@ -234,9 +234,11 @@ final class ShareCoordinator: ObservableObject {
             if video.status != "ready" {
                 try await uploadMissingParts(api: api, token: token, video: video,
                                              file: store.cachedUpload(for: rec.clientRef), recording: recording)
+                try Task.checkCancellation()
                 video = try await api.complete(token: token, videoID: video.id)
             }
-            guard video.status == "ready", URL(string: video.url) != nil else { throw ShareError.invalidResponse }
+            guard video.status == "ready", video.id == rec.videoID,
+                  video.clientRef == rec.clientRef, video.watchURL != nil else { throw ShareError.invalidResponse }
 
             // 5. Done: copy the link, forget the temporary copy.
             rec.status = .ready
@@ -262,6 +264,10 @@ final class ShareCoordinator: ObservableObject {
 
     private func uploadMissingParts(api: ShareAPI, token: String, video: RemoteVideo, file: URL, recording: URL) async throws {
         let size = video.sizeBytes, partSize = video.partSizeBytes
+        guard Self.validParts(size: size, localSize: MP4Exporter.fileSize(file), partSize: partSize,
+                              count: video.partCount, received: video.receivedParts ?? []) else {
+            throw ShareError.invalidResponse
+        }
         let have = Set(video.receivedParts ?? [])
         var done: Int64 = 0
         for n in have { done += Self.partLength(n, size: size, partSize: partSize, count: video.partCount) }
@@ -290,6 +296,15 @@ final class ShareCoordinator: ObservableObject {
             done += length
             setPhase(recording, .uploading(Double(done) / Double(max(1, size))))
         }
+    }
+
+    // Validate all server-provided offsets before constructing ranges or
+    // seeking the file. The division form avoids overflow for large sizes.
+    nonisolated static func validParts(size: Int64, localSize: Int64, partSize: Int64,
+                                       count: Int, received: [Int]) -> Bool {
+        guard size == localSize, size > 0, partSize > 0, (1...10_000).contains(count),
+              (size - 1) / partSize + 1 == Int64(count) else { return false }
+        return received.allSatisfy { (1...count).contains($0) }
     }
 
     nonisolated static func partLength(_ n: Int, size: Int64, partSize: Int64, count: Int) -> Int64 {
@@ -420,6 +435,6 @@ final class ShareCoordinator: ObservableObject {
     }
 
     static func daysText(_ days: Double) -> String {
-        days >= 1 ? "\(Int(days.rounded())) days" : String(format: "%.0f seconds", days * 86_400)
+        days >= 1 ? String(format: "%.0f days", days) : String(format: "%.0f seconds", days * 86_400)
     }
 }

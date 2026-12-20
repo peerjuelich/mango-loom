@@ -22,7 +22,7 @@ final class EditorPreviewView: NSView {
     var onTimeChanged: ((Double) -> Void)?
 
     init(screenURL: URL, cameraURL: URL, keyframes: [Keyframe]) {
-        self.keyframes = keyframes.isEmpty ? [Keyframe(t: 0, layout: .defaultBottomRight)] : keyframes
+        self.keyframes = keyframes.isEmpty ? [Keyframe(t: 0, layout: .defaultBottomRight)] : keyframes.sorted { $0.t < $1.t }
         screenPlayer = AVPlayer(url: screenURL)
         cameraPlayer = AVPlayer(url: cameraURL)
         super.init(frame: .zero)
@@ -98,7 +98,7 @@ final class EditorPreviewView: NSView {
         let cx = cr.minX + l.centerX * cr.width
         let cy = cr.minY + (1 - l.centerY) * cr.height
         cameraContainer.frame = CGRect(x: cx - d / 2, y: cy - d / 2, width: d, height: d)
-        cameraContainer.cornerRadius = l.cornerRatio >= 0.5 ? d / 2 : d * 0.18
+        cameraContainer.cornerRadius = d * min(0.5, max(0, l.cornerRatio))
         cameraLayer.frame = cameraContainer.bounds
         cameraLayer.setAffineTransform(l.mirrored ? CGAffineTransform(scaleX: -1, y: 1) : .identity)
         CATransaction.commit()

@@ -74,6 +74,9 @@ enum MP4Exporter {
         let fm = FileManager.default
         guard fm.fileExists(atPath: source.path), fileSize(source) > 0 else { throw MP4ExportError.sourceMissing }
 
+        guard source.resolvingSymlinksInPath().standardizedFileURL != destination.resolvingSymlinksInPath().standardizedFileURL else {
+            throw MP4ExportError.exportFailed("choose a different destination from the original")
+        }
         let asset = AVURLAsset(url: source)
         let videoTracks = (try? await asset.loadTracks(withMediaType: .video)) ?? []
         guard let video = videoTracks.first else { throw MP4ExportError.noVideoTrack }
@@ -147,8 +150,12 @@ enum MP4Exporter {
         if Task.isCancelled { throw MP4ExportError.cancelled }
 
         let result = try await verify(temp, expectedDuration: duration.seconds, remuxed: canRemux)
-        if fm.fileExists(atPath: destination.path) { try fm.removeItem(at: destination) }
-        try fm.moveItem(at: temp, to: destination)
+        if Task.isCancelled { throw MP4ExportError.cancelled }
+        // Both paths share a directory. An atomic rename either replaces the
+        // file or leaves the original destination intact on failure.
+        guard rename(temp.path, destination.path) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
         progress(1)
         Log.write("EXPORT \(profile.label) ok — \(source.lastPathComponent) → \(destination.lastPathComponent) \(result.width)x\(result.height) \(result.videoCodec) \(result.bytes / 1_000_000) MB remux=\(canRemux)")
         return MP4ExportResult(url: destination, bytes: result.bytes, duration: result.duration,
@@ -283,7 +290,12 @@ enum MP4Exporter {
         writer.startSession(atSourceTime: .zero)
         while let buffer = output.copyNextSampleBuffer() {
             if Task.isCancelled { reader.cancelReading(); writer.cancelWriting(); throw MP4ExportError.cancelled }
-            while !input.isReadyForMoreMediaData { try await Task.sleep(nanoseconds: 2_000_000) }
+            while !input.isReadyForMoreMediaData {
+                guard writer.status == .writing else {
+                    throw MP4ExportError.exportFailed(writer.error?.localizedDescription ?? "audio mix stopped")
+                }
+                try await Task.sleep(nanoseconds: 2_000_000)
+            }
             if !input.append(buffer) { break }
         }
         input.markAsFinished()

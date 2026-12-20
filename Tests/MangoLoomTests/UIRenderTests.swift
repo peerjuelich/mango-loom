@@ -76,6 +76,32 @@ final class UIRenderTests: XCTestCase {
                          URL(fileURLWithPath: out, isDirectory: true))
     }
 
+    func testRenderSmallWindowAndLiveControls() async throws {
+        guard let out = ProcessInfo.processInfo.environment["MANGO_RENDER_UI"] else {
+            throw XCTSkip("set MANGO_RENDER_UI=<dir> to render")
+        }
+        let dir = URL(fileURLWithPath: out, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let transcript = TranscribeModel()
+        transcript.fileName = "Mango Loom recording"
+        transcript.availableLocales = [transcript.selectedLocale]
+        transcript.rawTranscript = "The quick brown fox jumps over the lazy dog."
+        transcript.rawSubtitles = "1\n00:00:00,000 --> 00:00:03,000\nThe quick brown fox jumps over the lazy dog.\n\n"
+        transcript.rebuildTranscript()
+        transcript.phase = .done
+        try await render(TranscribePane(model: transcript).frame(width: 560, height: 480), "8-transcript", dir)
+        let m = AppModel()
+        m.presenterScript = "Welcome to this demonstration."
+        m.cameras = [.init(id: "demo", name: "Test camera")]
+        m.selectedCameraID = "demo"
+        try await render(PresenterPane(model: m).frame(width: 620, height: 640), "9-presenter", dir)
+        m.phase = .paused
+        m.clipCount = 2
+        m.elapsed = 125
+        m.statusMessage = "Paused"
+        try await render(ControlPanelView(model: m, embedded: true).frame(width: 560), "10-paused", dir)
+    }
+
     private func render<V: View>(_ view: V, _ name: String, _ dir: URL) async throws {
         let host = NSHostingView(rootView: view.background(Color(nsColor: .windowBackgroundColor)))
         let size = host.fittingSize

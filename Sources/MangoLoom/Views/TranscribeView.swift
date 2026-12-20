@@ -24,6 +24,18 @@ final class TranscribeModel: ObservableObject {
     @Published var selectedLocale: Locale = .current
 
     var currentURL: URL?
+    private(set) var runID = UUID()
+    var rawSubtitles = ""
+    var subtitles: String {
+        // Apply corrections only to cue body lines, never IDs or timing.
+        rawSubtitles.components(separatedBy: "\n\n").map { cue in
+            let lines = cue.components(separatedBy: "\n")
+            guard lines.count >= 3 else { return cue }
+            return (Array(lines.prefix(2)) + lines.dropFirst(2).map {
+                Self.corrected($0, with: corrections)
+            }).joined(separator: "\n")
+        }.joined(separator: "\n\n")
+    }
 
     // Wired by AppDelegate.
     var onPickFile: (() -> Void)?
@@ -31,11 +43,24 @@ final class TranscribeModel: ObservableObject {
     var onCancel: (() -> Void)?
     var onCopy: (() -> Void)?
     var onSaveToDownloads: (() -> Void)?
+    var onSaveSubtitles: (() -> Void)?
     var onCorrectionsChanged: ((String) -> Void)?
     var onVocabularyChanged: ((String) -> Void)?
     var onTimestampsChanged: ((Bool) -> Void)?
 
+    func cancel() {
+        onCancel?()
+        reset()
+    }
+
     func reset() {
+        runID = UUID()
+        fileName = ""
+        currentURL = nil
+        rawSubtitles = ""
+        onSaveToDownloads = nil
+        onSaveSubtitles = nil
+        onCopy = nil
         phase = .idle; progress = 0; statusText = ""
         transcript = ""; rawTranscript = ""; rawWords = []; stampedLines = []
         errorMessage = ""; copied = false
@@ -43,6 +68,7 @@ final class TranscribeModel: ObservableObject {
 
     /// Re-apply the correction rules to the raw transcript (live, no re-transcribe).
     func applyCorrectionsNow() {
+        copied = false
         rebuildTranscript()
         onCorrectionsChanged?(corrections)
     }
@@ -133,7 +159,12 @@ struct TranscribePane: View {
             case .idle:    dropZone
             case .running: runningView
             case .failed:  failedView
-            case .done:    doneView
+            case .done:
+                GeometryReader { available in
+                    ScrollView {
+                        doneView.frame(minHeight: available.size.height, alignment: .top)
+                    }
+                }
             }
 
             Spacer(minLength: 0)
@@ -188,7 +219,7 @@ struct TranscribePane: View {
                     Image(systemName: "lock.shield.fill").foregroundStyle(.green)
                     Text("Transcribing on your Mac — \(Int(model.progress * 100))%")
                     Spacer()
-                    Button("Cancel") { model.onCancel?() }.buttonStyle(.link)
+                    Button("Cancel") { model.cancel() }.buttonStyle(.link)
                 }
             } else {
                 ProgressView()
@@ -196,7 +227,7 @@ struct TranscribePane: View {
                     Image(systemName: "arrow.down.circle.fill").foregroundStyle(.blue)
                     Text(model.statusText)
                     Spacer()
-                    Button("Cancel") { model.onCancel?() }.buttonStyle(.link)
+                    Button("Cancel") { model.cancel() }.buttonStyle(.link)
                 }
                 Text("One-time download · afterwards it works fully offline.")
                     .font(.caption2).foregroundStyle(.tertiary)
@@ -254,7 +285,7 @@ struct TranscribePane: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(22)
             }
-            .frame(maxWidth: .infinity, minHeight: 220, maxHeight: .infinity)
+            .frame(maxWidth: .infinity, minHeight: 130, maxHeight: .infinity)
             .background(RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .fill(Color(nsColor: .textBackgroundColor)))
             .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -275,6 +306,9 @@ struct TranscribePane: View {
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered).controlSize(.large)
+                Button("Save .srt") { model.onSaveSubtitles?() }
+                    .buttonStyle(.bordered).controlSize(.large)
+                    .disabled(model.rawSubtitles.isEmpty)
             }
 
             Divider().padding(.top, 2)
@@ -285,14 +319,13 @@ struct TranscribePane: View {
                         Text(Self.languageName(loc)).tag(loc)
                     }
                 }
-                .labelsHidden().frame(maxWidth: 200)
+                .labelsHidden().frame(maxWidth: 320)
                 Button {
                     if let url = model.currentURL { model.onStart?(url, model.selectedLocale) }
                 } label: { Label("Re-transcribe", systemImage: "arrow.clockwise") }
                 .buttonStyle(.bordered)
                 .disabled(model.currentURL == nil)
                 Spacer()
-                Text("Wrong language? Re-transcribe.").font(.caption2).foregroundStyle(.tertiary)
             }
 
             DisclosureGroup {

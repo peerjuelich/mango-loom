@@ -31,6 +31,10 @@ struct RemoteVideo: Codable, Sendable, Identifiable, Equatable {
 
     var expiresDate: Date? { ISO8601DateFormatter.withFraction.date(from: expiresAt) }
     var createdDate: Date? { ISO8601DateFormatter.withFraction.date(from: createdAt) }
+    var watchURL: URL? {
+        guard status == "ready", let expiresDate, expiresDate > Date() else { return nil }
+        return ShareServerAddress.watchURL(url)
+    }
     var isLive: Bool { status == "ready" || status == "uploading" }
 }
 
@@ -228,6 +232,12 @@ enum ShareServerAddress {
         c.user = nil
         c.password = nil
         guard let url = c.url else { throw ShareError.insecureServer }
+        return url
+    }
+
+    static func watchURL(_ raw: String) -> URL? {
+        guard let url = URL(string: raw), url.user == nil, url.password == nil,
+              (try? validate(raw)) != nil else { return nil }
         return url
     }
 

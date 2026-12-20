@@ -4,11 +4,36 @@ import AppKit
 
 enum RecordingError: LocalizedError {
     case noDisplay
+    case areaUnavailable
+    case cannotExcludeOverlays
     case exportFailed
     var errorDescription: String? {
         switch self {
+        case .cannotExcludeOverlays: return "Couldn’t hide notes and recording controls. Reopen Mango Loom and try again."
+        case .areaUnavailable: return "The selected display or area changed. Select the area again."
         case .noDisplay:    return "No display available to record."
         case .exportFailed: return "Couldn't assemble the recording."
+        }
+    }
+}
+
+/// Preserve separate microphone and system tracks through editing. Each input
+/// can start late or end early, so insert only the audio actually present.
+struct RecordingAudio {
+    private var tracks: [AVMutableCompositionTrack] = []
+
+    mutating func append(_ asset: AVAsset, range: CMTimeRange, to composition: AVMutableComposition,
+                         at offset: CMTime) async throws {
+        let inputs = try await asset.loadTracks(withMediaType: .audio)
+        for (index, source) in inputs.enumerated() {
+            if index == tracks.count {
+                guard let track = composition.addMutableTrack(withMediaType: .audio,
+                        preferredTrackID: kCMPersistentTrackID_Invalid) else { throw RecordingError.exportFailed }
+                tracks.append(track)
+            }
+            let overlap = CMTimeRangeGetIntersection(range, otherRange: try await source.load(.timeRange))
+            guard overlap.isValid, !overlap.isEmpty else { continue }
+            try tracks[index].insertTimeRange(overlap, of: source, at: offset + (overlap.start - range.start))
         }
     }
 }
@@ -33,16 +58,43 @@ struct SegmentParams {
 /// app's windows and re-admits only the camera bubble.
 @MainActor
 final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDelegate {
+    /// A file-backed capture source lets integration tests drive the real
+    /// recording lifecycle without starting hardware or using personal folders.
+    struct FileCapture {
+        let staging: URL
+        let destination: URL
+        var availableBytes: () -> Int64 = { .max }
+        let writeSegment: (SegmentParams, URL) async throws -> Void
+    }
+
+    private let fileCapture: FileCapture?
+    init(fileCapture: FileCapture? = nil) {
+        self.fileCapture = fileCapture
+        super.init()
+    }
+
+    private var destination: URL { fileCapture?.destination ?? RecordingsLibrary.outputFolder }
+    private var availableBytes: Int64 { fileCapture?.availableBytes() ?? Self.freeDiskBytes() }
     private var stream: SCStream?
     private var recordingOutput: SCRecordingOutput?
     private var activity: NSObjectProtocol?
     private var isStopping = false
 
     private(set) var phase: RecordingPhase = .idle
-    private var transitioning = false
+    private var finishWaiters: [CheckedContinuation<Void, Never>] = []
+    private var transitioning = false {
+        didSet {
+            if !transitioning {
+                let waiting = finishWaiters
+                finishWaiters.removeAll()
+                for continuation in waiting { continuation.resume() }
+            }
+        }
+    }
     private(set) var isSaving = false
     var canStart: Bool { phase == .idle && !transitioning && !isSaving }
     var onSavingChanged: ((Bool) -> Void)?
+    private(set) var rejectedRetake = false
     private var params: SegmentParams?
     private var sessionDir: URL?
     private var segments: [URL] = []
@@ -96,7 +148,7 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
         }
         // 4K/60 fills disk fast — a full disk makes the system kill the stream
         // mid-recording. Refuse up front with a clear reason instead.
-        if let message = Self.lowDiskStartMessage() {
+        if let message = Self.lowDiskStartMessage(free: availableBytes) {
             onPhaseChange?(.idle, message)
             return
         }
@@ -107,17 +159,10 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
         interruptRecoveryCount = 0
         micForSegment = [:]
         params = p
-        sessionDir = Self.makeSessionDir()
+        sessionDir = Self.makeSessionDir(in: fileCapture?.staging ?? RecordingsLibrary.folder)
 
-        // Decouple the mic from the screen stream (unless we also need system
-        // audio, which ScreenCaptureKit mixes for us). A standalone capture
-        // session bound to the chosen device shrugs off other devices coming
-        // and going — so the screen recording no longer stops on a mic change.
-        // Record the mic IN the screen stream so the OS (SCRecordingOutput) writes
-        // one complete file per take — with audio and a proper moov. NO separate mic
-        // file and NO save-time mux/re-copy, which is what filled a near-full disk and
-        // left a moov-less, unplayable recording. A single take is then just moved at
-        // save (instant, needs no extra space). This is the reliable, OS-native path.
+        // Use in-stream audio so a single take can be moved without a second copy.
+        replacingLast = false
         separateMic = false
         Log.write("mic in-stream (single-file capture, no post-mux)")
 
@@ -131,7 +176,7 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
         defer { transitioning = false }
         await stopCurrentStream()
         phase = .paused
-        onPhaseChange?(.paused, "Paused")
+        onPhaseChange?(.paused, rejectedRetake ? "Retake failed. The previous clip is still saved." : "Paused")
     }
 
     func resume() async {
@@ -147,19 +192,24 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
         guard phase == .paused, !transitioning, let params else { return }
         transitioning = true
         defer { transitioning = false }
-        if let last = segments.popLast() {
-            try? FileManager.default.removeItem(at: last)
-            if let mic = micForSegment.removeValue(forKey: last) { try? FileManager.default.removeItem(at: mic) }
-            Log.write("RETAKE — dropped \(last.lastPathComponent), \(segments.count) clip(s) kept")
-        }
+        // Keep the original until we have a playable replacement, including
+        // when permissions or a disconnected display prevent starting.
+        replacingLast = !segments.isEmpty
         await startSegment(params)
+        if phase != .recording { replacingLast = false }
     }
 
-    var clipCount: Int { segments.count }
+    private(set) var replacingLast = false
+    var clipCount: Int { segments.count - (replacingLast ? 1 : 0) }
 
     /// Stop and assemble everything captured so far into one file.
     func finish() async {
-        guard phase != .idle, !transitioning else { return }
+        // A stop pressed while pausing or reconnecting must still take effect.
+        let session = sessionDir
+        while transitioning {
+            await withCheckedContinuation { finishWaiters.append($0) }
+        }
+        guard phase != .idle, session == sessionDir else { return }
         transitioning = true
         defer { transitioning = false }
         stopDiskMonitor()
@@ -195,9 +245,9 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
         // Merging writes a full second copy of the footage; if the disk can't fit
         // that, don't risk it — keep the clips (an instant move) so nothing is lost.
         let totalBytes = segs.reduce(Int64(0)) { $0 + Int64(Self.fileSize($1)) }
-        let free = Self.freeDiskBytes()
+        let free = availableBytes
         let canMerge = free > totalBytes + 1_200_000_000
-        let finalURL = Self.unusedURL(Self.makeOutputURL())
+        let finalURL = Self.unusedURL(Self.makeOutputURL(in: destination))
         let wasMove = (segs.count == 1 && !separateMic)
         do {
             if wasMove {
@@ -211,7 +261,13 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
             // Never hand back a broken recording silently: verify it actually plays.
             let v = await Self.validate(finalURL)
             Log.write("OUTPUT \(v.ok ? "verified" : "INVALID") — \(v.info)")
-            if !v.ok && !wasMove {
+            if !v.ok && wasMove {
+                onFinished?(finalURL)
+                onPhaseChange?(.idle, "Saved \(finalURL.lastPathComponent), but it may be damaged. Check playback in Library.")
+                cleanupSession(preserveRemaining: true)
+                return
+            }
+            if !v.ok {
                 try? FileManager.default.removeItem(at: finalURL)   // bad export — keep the raw clips instead
                 throw RecordingError.exportFailed
             }
@@ -226,7 +282,7 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
             // Couldn't merge (disk full / export error). NEVER discard the take —
             // keep every clip in the library as playable parts. It's a move, so it
             // works even with a full disk; the next launch also rescues leftovers.
-            let saved = Self.salvageToLibrary(segs, mic: micForSegment)
+            let saved = Self.salvageToLibrary(segs, mic: micForSegment, destination: destination)
             segments = []
             Log.write("SAVE could-not-merge (\(canMerge ? Self.describe(error) : "disk too full free=\(free) need≈\(totalBytes)")) — kept \(saved.count) clip(s)")
             onFinished?(saved.first)
@@ -262,10 +318,24 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
             onPhaseChange?(phase, "Recording…")   // never leave the UI stuck mid-transition
             return
         }
+        rejectedRetake = false
         do {
+            if let fileCapture, let sessionDir {
+                segmentCounter += 1
+                let url = sessionDir.appendingPathComponent("segment-\(segmentCounter).mov")
+                try await fileCapture.writeSegment(p, url)
+                currentSegmentURL = url
+                phase = .recording
+                onPhaseChange?(.recording, "Recording…")
+                return
+            }
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             let display: SCDisplay
-            if let region = p.region, let match = content.displays.first(where: { $0.displayID == region.displayID }) {
+            if let region = p.region {
+                guard let match = content.displays.first(where: { $0.displayID == region.displayID }),
+                      region.fits(display: match.displayID, width: match.width, height: match.height) else {
+                    throw RecordingError.areaUnavailable
+                }
                 display = match
             } else if let main = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) {
                 display = main                 // record the active (main) display, not just the first
@@ -283,11 +353,8 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
                 exceptions.append(bubble)   // baked-in mode keeps the bubble; editable mode = clean screen
             }
             let filter: SCContentFilter
-            if let myApp {
-                filter = SCContentFilter(display: display, excludingApplications: [myApp], exceptingWindows: exceptions)
-            } else {
-                filter = SCContentFilter(display: display, excludingWindows: [])
-            }
+            guard let myApp else { throw RecordingError.cannotExcludeOverlays }
+            filter = SCContentFilter(display: display, excludingApplications: [myApp], exceptingWindows: exceptions)
 
             let config = SCStreamConfiguration()
             let scale = Self.scaleFactor(for: display.displayID)
@@ -372,6 +439,7 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
             recordingOutput = nil
             currentSegmentURL = nil
             endActivity()
+            replacingLast = false
             phase = segments.isEmpty ? .idle : .paused
             let msg = (error as NSError).code == -3801
                 ? "Screen Recording is off for Mango Loom — turn it on in System Settings ▸ Privacy & Security ▸ Screen Recording, then record again."
@@ -398,6 +466,10 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
     }
 
     private func stopCurrentStream() async {
+        if fileCapture != nil {
+            await finalizeCurrentSegment()
+            return
+        }
         guard let stream else { return }
         isStopping = true
         do { try await stream.stopCapture() }
@@ -424,7 +496,19 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
         // SCRecordingOutput finalizes the file (moov atom) asynchronously after
         // stopCapture returns — at 4K/HEVC this can take a moment. Wait for the
         // file to settle before moving/merging it, or we hit "file not found".
-        await Self.waitUntilFinalized(url)
+        if fileCapture == nil { await Self.waitUntilFinalized(url) }
+        if replacingLast {
+            replacingLast = false
+            guard await Self.validate(url).ok else {
+                Log.write("RETAKE invalid replacement, keeping the previous clip")
+                rejectedRetake = true
+                return
+            }
+            if let last = segments.popLast() {
+                try? FileManager.default.removeItem(at: last)
+                if let mic = micForSegment.removeValue(forKey: last) { try? FileManager.default.removeItem(at: mic) }
+            }
+        }
         if Self.fileHasData(url) {
             segments.append(url)
             if let m = micURL, Self.fileHasData(m) { micForSegment[url] = m }
@@ -459,7 +543,13 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
         let vids = (try? await asset.loadTracks(withMediaType: .video)) ?? []
         let auds = (try? await asset.loadTracks(withMediaType: .audio)) ?? []
         let bytes = fileSize(url)
-        let ok = dur.isFinite && dur > 0.4 && !vids.isEmpty && bytes > 200_000
+        // Small static screen captures can be only a few kilobytes.
+        var ok = false
+        if dur.isFinite, dur > 0, !vids.isEmpty, bytes > 0 {
+            let generator = AVAssetImageGenerator(asset: asset)
+            generator.maximumSize = CGSize(width: 160, height: 90)
+            ok = (try? await generator.image(at: CMTime(seconds: dur / 2, preferredTimescale: 600))) != nil
+        }
         return (ok, "dur=\(String(format: "%.1f", dur))s video=\(vids.count) audio=\(auds.count) bytes=\(bytes)")
     }
 
@@ -492,8 +582,7 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
     /// open (armed → isStarting) and immediately shut (isStarting reset to
     /// false on the failure callback), which read as "the camera widget keeps
     /// closing whenever I hit record."
-    static func lowDiskStartMessage() -> String? {
-        let free = freeDiskBytes()
+    static func lowDiskStartMessage(free: Int64 = RecordingController.freeDiskBytes()) -> String? {
         guard free < minStartBytes else { return nil }
         Log.write("START blocked — only \(free) bytes free")
         return "Not enough disk space (\(freeSpaceDescription(free)) free) — free up room, then record."
@@ -525,7 +614,7 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
                 if beats % 10 == 0, let seg = currentSegmentURL {
                     Log.write("HEARTBEAT — segment \(segmentCounter): \(Self.fileSize(seg) / 1_000_000) MB written, disk free \(Self.freeDiskBytes() / 1_000_000_000) GB")
                 }
-                if Self.freeDiskBytes() < Self.lowDiskBytes {
+                if availableBytes < Self.lowDiskBytes {
                     Log.write("LOW DISK — auto-finishing to preserve the recording")
                     onPhaseChange?(.recording, "Disk almost full — saving your recording…")
                     // Detach from the shared handle BEFORE finishing: finish()/assemble()
@@ -551,18 +640,18 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
     private func merge(_ urls: [URL], to output: URL) async throws {
         let composition = AVMutableComposition()
         let vTrack = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)
-        let aTrack = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
+        var audio = RecordingAudio()
         var cursor = CMTime.zero
         for url in urls {
             let asset = AVURLAsset(url: url)
             let duration = try await asset.load(.duration)
+            guard let vTrack, duration.isNumeric, duration > .zero,
+                  let video = try await asset.loadTracks(withMediaType: .video).first else {
+                throw RecordingError.exportFailed
+            }
             let range = CMTimeRange(start: .zero, duration: duration)
-            if let v = try await asset.loadTracks(withMediaType: .video).first {
-                try vTrack?.insertTimeRange(range, of: v, at: cursor)
-            }
-            if let a = try await asset.loadTracks(withMediaType: .audio).first {
-                try? aTrack?.insertTimeRange(range, of: a, at: cursor)
-            }
+            try vTrack.insertTimeRange(range, of: video, at: cursor)
+            try await audio.append(asset, range: range, to: composition, at: cursor)
             cursor = CMTimeAdd(cursor, duration)
         }
 
@@ -632,7 +721,7 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
         let desc = Self.describe(error)
         Task { @MainActor in
             // Ignore the stop callback that follows our own stopCapture().
-            if self.isStopping || self.stream == nil { return }
+            guard !self.isStopping, self.stream === stream else { return }
             await self.recoverFromUnexpectedStop(reason: desc)
         }
     }
@@ -644,7 +733,7 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
     nonisolated func recordingOutput(_ recordingOutput: SCRecordingOutput, didFailWithError error: Error) {
         let desc = Self.describe(error)
         Task { @MainActor in
-            if self.isStopping || self.stream == nil { return }
+            guard !self.isStopping, self.recordingOutput === recordingOutput else { return }
             await self.recoverFromUnexpectedStop(reason: desc)
         }
     }
@@ -652,8 +741,8 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
     /// The system (or a hardware/display change) stopped the stream mid-recording.
     /// Don't throw away the take: finalize and keep what we captured, then try to
     /// resume recording so a meeting keeps going. If we can't resume, save it.
-    private func recoverFromUnexpectedStop(reason: String) async {
-        guard !transitioning else { return }
+    func recoverFromUnexpectedStop(reason: String) async {
+        guard phase == .recording, !transitioning else { return }
         transitioning = true
         defer { transitioning = false }
         self.stream = nil
@@ -666,7 +755,7 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
 
         // A full disk makes the system kill the stream; resuming would just fail
         // again (and burn space). Save what we have instead of looping.
-        if Self.freeDiskBytes() < Self.lowDiskBytes {
+        if availableBytes < Self.lowDiskBytes {
             Log.write("RECOVER skipped — disk almost full, saving what we have")
             onPhaseChange?(phase, "Disk almost full — saving…")
             await assemble(interrupted: true)
@@ -678,7 +767,7 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
             interruptRecoveryCount += 1
             onPhaseChange?(phase, "Reconnecting…")
             await startSegment(params)
-            if stream != nil {
+            if stream != nil || (fileCapture != nil && phase == .recording) {
                 Log.write("RECOVER ok — resumed as segment \(segmentCounter)")
                 interruptRecoveryCount = 0    // fresh budget for the next interruption
                 return                        // recording continues seamlessly
@@ -710,8 +799,8 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
     /// Durable staging folder INSIDE the library (same volume → instant moves) so
     /// finalized clips survive a crash or an interrupted merge, instead of a temp
     /// dir the OS wipes out. Hidden (leading dot) so the library list skips it.
-    private static func makeSessionDir() -> URL {
-        let base = RecordingsLibrary.folder
+    private static func makeSessionDir(in folder: URL) -> URL {
+        let base = folder
             .appendingPathComponent(".incoming-\(UUID().uuidString)", isDirectory: true)
         try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
         return base
@@ -800,12 +889,12 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
         return remaining
     }
 
-    private static func makeOutputURL() -> URL {
+    private static func makeOutputURL(in folder: URL) -> URL {
         let fmt = DateFormatter()
         fmt.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss"
         // Finished recordings go straight to ~/Downloads (user request) — same
         // volume as the staging folder, so this stays an instant move.
-        return RecordingsLibrary.outputFolder.appendingPathComponent("Mango Loom \(fmt.string(from: Date())).mov")
+        return folder.appendingPathComponent("Mango Loom \(fmt.string(from: Date())).mov")
     }
 }
 

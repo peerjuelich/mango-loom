@@ -79,12 +79,14 @@ final class CameraManager: NSObject {
     var isRecordingFile: Bool { movieOutput.isRecording }
 
     func startRecording(to url: URL) {
-        guard currentInput != nil else { return }   // no camera, nothing to record
+        recordingURL = nil
+        guard currentInput != nil else { return }
         if !session.outputs.contains(movieOutput), session.canAddOutput(movieOutput) {
             session.beginConfiguration()
             session.addOutput(movieOutput)
             session.commitConfiguration()
         }
+        guard session.outputs.contains(movieOutput) else { return }
         // Record raw (un-mirrored); mirroring is applied later in the compositor.
         if let conn = movieOutput.connection(with: .video), conn.isVideoMirroringSupported {
             conn.automaticallyAdjustsVideoMirroring = false
@@ -112,6 +114,9 @@ extension CameraManager: AVCaptureFileOutputRecordingDelegate {
                                 from connections: [AVCaptureConnection],
                                 error: Error?) {
         Task { @MainActor in
+            guard self.recordingURL == outputFileURL else { return }
+            let success = error == nil || (error as NSError?)?.userInfo[AVErrorRecordingSuccessfullyFinishedKey] as? Bool == true
+            if !success { self.recordingURL = nil }
             let cont = self.recordContinuation
             self.recordContinuation = nil
             // Drop the file output once done — leaving it attached costs resources
@@ -121,7 +126,7 @@ extension CameraManager: AVCaptureFileOutputRecordingDelegate {
                 self.session.removeOutput(self.movieOutput)
                 self.session.commitConfiguration()
             }
-            cont?.resume(returning: error == nil ? outputFileURL : nil)
+            cont?.resume(returning: success ? outputFileURL : nil)
         }
     }
 }

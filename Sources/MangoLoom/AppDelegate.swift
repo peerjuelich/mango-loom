@@ -31,8 +31,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let mp4Saver = MP4SaveController()
     private let share = ShareCoordinator()
     private var editorWindow: EditorWindow?
-    private var editableSession = false
+    private var editableSession = false {
+        didSet { model.isEditableSession = editableSession }
+    }
     private var finishingEdit = false
+    private var exportingEdit = false
     private var editableCamURL: URL?
     private var recordingMicID = ""        // mic bound at recording start
     private var pendingMicRebind = false   // mic was unplugged mid-recording
@@ -47,6 +50,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var pillHoverShown = false
     private var segmentStart: Date?
     private var clipDurations: [TimeInterval] = []
+    private var replacedDuration: TimeInterval?
     private var hiddenToDock = false
     private var bubbleShown = false   // true once the bubble is on screen this session (avoids re-snapping)
 
@@ -177,13 +181,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private weak var hudLabel: NSTextField?
 
     private func wireUpdater() {
-        updater.onUpdateAvailable = { [weak self] info in self?.promptUpdate(info) }
+        updater.canInstall = { [weak self] in
+            guard let self else { return false }
+            return self.recorder.canStart && !self.model.isStarting && !self.model.isSaving &&
+                !self.share.hasActiveUploads && !self.mp4Saver.isExporting &&
+                self.transcribeModel.phase != .running && !self.exportingEdit
+        }
+        updater.onUpdateAvailable = { [weak self] info, userInitiated in
+            guard userInitiated || NSApp.isActive else { return }
+            self?.promptUpdate(info)
+        }
         updater.onUpToDate = { [weak self] in
             self?.infoAlert("You're up to date",
                             "Mango Loom \(self?.updater.currentVersion ?? "") is the latest version.")
         }
-        updater.onStatus = { [weak self] msg in self?.showUpdateHUD(msg) }
+        updater.onStatus = { [weak self] msg in
+            if msg.hasPrefix("Update paused") {
+                self?.hideHUD()
+                self?.model.statusMessage = msg
+            } else {
+                self?.showUpdateHUD(msg)
+            }
+        }
         model.checkForUpdates = { [weak self] in
+            guard self?.updater.canInstall() == true else {
+                self?.model.statusMessage = "Check for updates after your recording or export finishes."
+                return
+            }
             if self?.hiddenToDock == true { self?.restoreFromDock() }
             self?.updater.check(userInitiated: true)
         }
@@ -196,8 +220,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func checkUpdatesFromMenu() { model.checkForUpdates?() }
 
     private func promptUpdate(_ info: UpdateInfo) {
-        if hiddenToDock { restoreFromDock() }
-        NSApp.activate(ignoringOtherApps: true)
+        guard updater.canInstall(), !updater.installing else { return }
         let alert = NSAlert()
         alert.messageText = "Update available — Mango Loom \(info.version)"
         alert.informativeText = info.notes?.isEmpty == false
@@ -646,6 +669,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let self else { return }
             let previous = self.model.phase
             Log.write("UI phase \(previous) → \(phase) — \(message) [presenter=\(self.presenterSession)]")
+            if phase == .idle, self.model.isStarting, self.editableSession {
+                self.finishEditable(screen: nil)
+            }
             self.model.phase = phase
             self.model.isStarting = false
             if phase == .idle { self.model.captureStalled = false }
@@ -667,7 +693,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self.library.refresh()
             // Show the new recording's preview (Save as MP4 / Share link) in the
             // main window. Switching panes doesn't activate the app or steal focus.
-            if let url, !self.editableSession {
+            if self.editableSession {
+                self.finishEditable(screen: url)
+            } else if let url {
                 self.library.selectedURL = url
                 self.nav.selection = .library
             }
@@ -764,7 +792,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             n += 1
         }
         do { try contents.write(to: dest, atomically: true, encoding: .utf8); return dest }
-        catch { Log.write("writeToDownloads failed: \(error.localizedDescription)"); return nil }
+        catch {
+            infoAlert("Couldn’t save transcript", FriendlyError.describe(error))
+            return nil
+        }
     }
 
     // MARK: Transcription — local, on-device speech-to-text
@@ -813,11 +844,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         showTranscribeSection()
 
         let t = transcribeModel
+        t.reset()
+        let runID = t.runID
         t.currentURL = url
         t.fileName = url.deletingPathExtension().lastPathComponent
         t.selectedLocale = locale
-        t.transcript = ""; t.rawWords = []; t.errorMessage = ""; t.statusText = ""
-        t.progress = 0; t.copied = false
         t.phase = .running
 
         transcriptionTask = Task { @MainActor [weak self] in
@@ -827,10 +858,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     url, locale: locale,
                     vocabulary: TranscribeModel.parsedVocabulary(t.vocabulary),
                     progress: { fraction in
-                        t.progress = fraction
+                        if t.runID == runID { t.progress = fraction }
                     }, status: { text in
-                        t.statusText = text
+                        if t.runID == runID { t.statusText = text }
                     })
+                guard t.runID == runID, !Task.isCancelled else { return }
+                t.rawSubtitles = result.srt
                 t.rawTranscript = result.text
                 t.rawWords = result.words
                 t.rebuildTranscript()
@@ -846,10 +879,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                         NSWorkspace.shared.activateFileViewerSelecting([txt])
                     }
                 }
+                t.onSaveSubtitles = { [weak self] in
+                    guard let self else { return }
+                    let base = url.deletingPathExtension().lastPathComponent
+                    if let file = self.writeToDownloads(self.transcribeModel.subtitles, baseName: base, ext: "srt") {
+                        NSWorkspace.shared.activateFileViewerSelecting([file])
+                    }
+                }
                 t.phase = .done
             } catch let e as Transcriber.TranscribeError where e.isCancelled {
                 // Superseded by a new run (e.g. re-transcribe) — leave state alone.
             } catch {
+                guard t.runID == runID, !Task.isCancelled else { return }
                 t.errorMessage = FriendlyError.describe(error)
                 t.phase = .failed
             }
@@ -911,7 +952,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             bubbleWindow.orderOut(nil)
             bubbleShown = false
             stopBubbleHover()
-            camera.stop()   // release the camera device whenever it's not on screen
+            if !editableSession { camera.stop() } // finishEditable waits for the file first
             Log.write("BUBBLE hidden")
         }
         layoutBubbleAttachments()
@@ -1110,7 +1151,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
         // Editable mode needs a camera (recorded separately).
-        editableSession = model.editableMode && !model.selectedCameraID.isEmpty
+        editableSession = model.shouldRecordEditable
         bubbleControls.setEditable(editableSession)
         recordingMicID = model.selectedMicID
         pendingMicRebind = false
@@ -1246,33 +1287,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func finishRecording() {
         guard model.phase != .idle else { Log.write("finishRecording ignored — already idle"); return }
         Log.write("finishRecording — phase=\(model.phase) editable=\(editableSession) presenter=\(presenterSession) clips=\(recorder.clipCount)")
-        if editableSession {
-            guard !model.isSaving else { return }
-            finishingEdit = true
-            model.isSaving = true
-            Task {
-                defer { finishingEdit = false; model.isSaving = false }
-                await recorder.finish()                       // produces the clean screen file
-                let cam = await camera.stopRecording()        // finalizes the camera file
-                let screen = model.lastRecordingURL
+        Task { await recorder.finish() }
+    }
+
+    /// Called for manual stops and automatic saves after a capture interruption.
+    private func finishEditable(screen: URL?) {
+        guard editableSession, !finishingEdit else { return }
+        finishingEdit = true
+        model.isSaving = true
+        Task {
+            defer {
+                finishingEdit = false
+                model.isSaving = false
                 editableSession = false
+                editableCamURL = nil
                 bubbleControls.setEditable(false)
-                guard let screen, let cam else {
-                    infoAlert("Couldn't open editor", "Screen or camera recording was missing.")
-                    return
-                }
-                let dur = (try? await AVURLAsset(url: screen).load(.duration))?.seconds ?? 0
-                if let ref = Projects.create(screen: screen, camera: cam, duration: dur,
-                                             keyframes: [Keyframe(t: 0, layout: initialLayout())],
-                                             name: "Mango Loom \(timestamp())") {
-                    library.refresh()
-                    openEditor(project: ref)
-                } else {
-                    infoAlert("Couldn't open editor", "Failed to save the project.")
-                }
             }
-        } else {
-            Task { await recorder.finish() }
+            let cam = await camera.stopRecording()
+            camera.stop()
+            guard let screen else { return }
+            guard let cam, cam == editableCamURL, await RecordingController.validate(cam).ok else {
+                infoAlert("Couldn’t open editor", "The camera recording was unavailable. Your screen recording is in the Library.")
+                return
+            }
+            let dur = (try? await AVURLAsset(url: screen).load(.duration))?.seconds ?? 0
+            if let ref = Projects.create(screen: screen, camera: cam, duration: dur,
+                                         keyframes: [Keyframe(t: 0, layout: initialLayout())],
+                                         name: "Mango Loom \(timestamp())") {
+                try? FileManager.default.removeItem(at: cam)
+                library.refresh()
+                openEditor(project: ref)
+            } else {
+                infoAlert("Couldn’t open editor", "Couldn’t save the project. Your screen recording is in the Library.")
+            }
         }
     }
 
@@ -1283,15 +1330,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let win = EditorWindow(screenURL: project.screenURL, cameraURL: project.cameraURL,
                                keyframes: data.keyframes)
         win.onSave = { [weak self] keyframes in
-            Projects.save(project, data: EditProjectData(keyframes: keyframes, duration: data.duration))
-            self?.library.refresh()
+            do {
+                try Projects.save(project, data: EditProjectData(keyframes: keyframes, duration: data.duration))
+                self?.library.refresh()
+            } catch {
+                self?.infoAlert("Couldn’t save edits", FriendlyError.describe(error))
+            }
         }
         win.onExport = { [weak self, weak win] keyframes in
             guard let self else { return }
+            guard !self.exportingEdit else {
+                win?.exportFinished()
+                self.infoAlert("Export in progress", "Wait for the current export to finish, then try again.")
+                return
+            }
+            self.exportingEdit = true
             self.showUpdateHUD("Exporting…")
             Task {
-                let out = RecordingsLibrary.folder
-                    .appendingPathComponent("Mango Loom \(self.timestamp()) (edited).mov")
+                defer { self.exportingEdit = false }
+                let out = RecordingController.unusedURL(RecordingsLibrary.outputFolder
+                    .appendingPathComponent("Mango Loom \(self.timestamp()) (edited).mov"))
                 do {
                     try await PiPExporter.export(screen: project.screenURL, camera: project.cameraURL,
                                                  keyframes: keyframes, to: out)
@@ -1335,8 +1393,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// Re-record the last clip in place (replaces it; earlier clips stay).
     private func retakeRecording() {
         guard model.phase == .paused else { return }
-        Log.write("ACTION retake — dropping last clip and re-recording")
-        if !clipDurations.isEmpty { clipDurations.removeLast() }   // drop the discarded clip's time
+        Log.write("ACTION retake — recording replacement")
         recorder.bubbleWindowNumber = model.bubbleEnabled ? bubbleWindow.windowNumber : nil
         Task { await recorder.retakeLast() }
     }
@@ -1353,11 +1410,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func updateElapsedTracking(previous: RecordingPhase, new: RecordingPhase) {
         switch new {
         case .recording:
-            if previous == .idle { clipDurations = [] }   // brand-new session
+            guard previous != .recording else { return }
+            if previous == .idle { clipDurations = [] }
+            replacedDuration = recorder.replacingLast ? clipDurations.popLast() : nil
             segmentStart = Date()
             startTimer()
         case .paused:
-            if let start = segmentStart { clipDurations.append(Date().timeIntervalSince(start)) }
+            if let start = segmentStart {
+                let elapsed = Date().timeIntervalSince(start)
+                clipDurations.append(recorder.rejectedRetake ? (replacedDuration ?? 0) : elapsed)
+            }
+            replacedDuration = nil
             segmentStart = nil
             stopTimer()
             model.elapsed = totalClipTime

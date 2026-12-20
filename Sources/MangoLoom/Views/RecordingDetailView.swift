@@ -214,18 +214,18 @@ struct SharedLinksPane: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(v.title.isEmpty ? "Removed video" : v.title).fontWeight(.medium).lineLimit(1)
                 Text(statusLine(v)).font(.caption).foregroundStyle(.secondary)
-                if v.status == "ready" {
+                if v.watchURL != nil {
                     Text(v.url).font(.caption.monospaced()).foregroundStyle(.tertiary).lineLimit(1).truncationMode(.middle)
                         .textSelection(.enabled)
                 }
             }
             Spacer()
-            if v.status == "ready" {
+            if v.watchURL != nil {
                 Button("Copy") {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(v.url, forType: .string)
                 }
-                Button { if let u = URL(string: v.url) { NSWorkspace.shared.open(u) } } label: { Image(systemName: "safari") }
+                Button { if let u = v.watchURL { NSWorkspace.shared.open(u) } } label: { Image(systemName: "safari") }
                     .help("Open in browser")
             }
             if v.isLive {
@@ -240,6 +240,7 @@ struct SharedLinksPane: View {
         let size = ByteCountFormatter.string(fromByteCount: v.sizeBytes, countStyle: .file)
         switch v.status {
         case "ready":
+            guard v.watchURL != nil else { return "Link expired or unavailable" }
             return "Anyone with the link can watch · \(size) · expires \(v.expiresDate.map(ShareCoordinator.dateText) ?? "?")"
         case "uploading": return "Upload not finished · \(size) — Retry from the recording in Library"
         case "revoked": return "Revoked · file deleted"

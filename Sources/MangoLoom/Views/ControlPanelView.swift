@@ -224,7 +224,7 @@ struct ControlPanelView: View {
                 }
 
             case .recording:
-                if model.editableMode {
+                if model.isEditableSession {
                     Text("Recording  \(model.elapsedString)")
                         .font(.caption).foregroundStyle(.secondary)
                     Button { model.requestFinish?() } label: {

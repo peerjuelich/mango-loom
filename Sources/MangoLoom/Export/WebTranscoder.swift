@@ -72,7 +72,9 @@ enum WebTranscoder {
                 AVLinearPCMIsBigEndianKey: false,
                 AVLinearPCMIsNonInterleaved: false,
             ])
-            if reader.canAdd(mix) { reader.add(mix); aOut = mix }
+            guard reader.canAdd(mix) else { throw MP4ExportError.exportFailed("couldn't read the audio") }
+            reader.add(mix)
+            aOut = mix
         }
 
         let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
@@ -108,7 +110,9 @@ enum WebTranscoder {
                 AVEncoderBitRateKey: audioBitrate,
             ])
             input.expectsMediaDataInRealTime = false
-            if writer.canAdd(input) { writer.add(input); aIn = input }
+            guard writer.canAdd(input) else { throw MP4ExportError.exportFailed("couldn't encode the audio") }
+            writer.add(input)
+            aIn = input
         }
 
         guard reader.startReading() else {

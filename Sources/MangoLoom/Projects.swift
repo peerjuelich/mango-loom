@@ -28,29 +28,38 @@ enum Projects {
 
     /// Move the recorded screen + camera into a new project folder and save data.
     static func create(screen: URL, camera: URL, duration: Double,
-                       keyframes: [Keyframe], name: String) -> ProjectRef? {
-        let dir = folder.appendingPathComponent(name, isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let dstScreen = dir.appendingPathComponent("screen.mov")
-        let dstCamera = dir.appendingPathComponent("camera.mov")
+                       keyframes: [Keyframe], name: String, in folder: URL = Projects.folder) -> ProjectRef? {
+        let fm = FileManager.default
+        guard !name.isEmpty, !name.contains("/"), name != ".", name != ".." else { return nil }
+        var dir = folder.appendingPathComponent(name, isDirectory: true)
+        var number = 1
+        while fm.fileExists(atPath: dir.path) {
+            number += 1
+            dir = folder.appendingPathComponent("\(name) (\(number))", isDirectory: true)
+        }
+        let ref = ProjectRef(folder: dir, date: Date())
         do {
-            try? FileManager.default.removeItem(at: dstScreen)
-            try? FileManager.default.removeItem(at: dstCamera)
-            try FileManager.default.moveItem(at: screen, to: dstScreen)
-            try FileManager.default.copyItem(at: camera, to: dstCamera)
+            try fm.createDirectory(at: dir, withIntermediateDirectories: false)
         } catch {
+            Log.write("project folder failed: \(error.localizedDescription)")
+            return nil
+        }
+        do {
+            // Move the user's only screen copy last, after every other fallible step.
+            try fm.copyItem(at: camera, to: ref.cameraURL)
+            try save(ref, data: EditProjectData(keyframes: keyframes, duration: duration))
+            try fm.moveItem(at: screen, to: ref.screenURL)
+            return ref
+        } catch {
+            try? fm.removeItem(at: dir)
             Log.write("project create failed: \(error.localizedDescription)")
             return nil
         }
-        let ref = ProjectRef(folder: dir, date: Date())
-        save(ref, data: EditProjectData(keyframes: keyframes, duration: duration))
-        return ref
     }
 
-    static func save(_ ref: ProjectRef, data: EditProjectData) {
-        if let json = try? JSONEncoder().encode(data) {
-            try? json.write(to: ref.jsonURL)
-        }
+    static func save(_ ref: ProjectRef, data: EditProjectData) throws {
+        let json = try JSONEncoder().encode(data)
+        try json.write(to: ref.jsonURL, options: .atomic)
     }
 
     static func load(_ ref: ProjectRef) -> EditProjectData {

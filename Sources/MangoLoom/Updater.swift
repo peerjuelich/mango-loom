@@ -22,8 +22,8 @@ final class Updater {
     private struct GHRelease: Decodable { let tag_name: String; let body: String?; let assets: [GHAsset] }
     private struct GHAsset: Decodable { let name: String; let browser_download_url: String }
 
-    /// (info) — a newer version is available.
-    var onUpdateAvailable: ((UpdateInfo) -> Void)?
+    /// A menu request should get a reply even when another app is active.
+    var onUpdateAvailable: ((UpdateInfo, Bool) -> Void)?
     /// (message) — progress / result text.
     var onStatus: ((String) -> Void)?
     /// user-initiated check found nothing newer.
@@ -43,16 +43,11 @@ final class Updater {
                 req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
                 req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
                 req.timeoutInterval = 15
-                let (data, _) = try await URLSession.shared.data(for: req)
-                let release = try JSONDecoder().decode(GHRelease.self, from: data)
-                guard let build = Self.buildNumber(from: release.tag_name),
-                      let dmg = release.assets.first(where: { $0.name.lowercased().hasSuffix(".dmg") }) else {
-                    if userInitiated { onUpToDate?() }
-                    return
-                }
-                if build > currentBuild {
-                    onUpdateAvailable?(UpdateInfo(version: Self.versionString(from: release.tag_name),
-                                                 build: build, url: dmg.browser_download_url, notes: release.body))
+                let (data, response) = try await URLSession.shared.data(for: req)
+                guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+                let info = try Self.releaseInfo(data)
+                if info.build > currentBuild {
+                    onUpdateAvailable?(info, userInitiated)
                 } else if userInitiated {
                     onUpToDate?()
                 }
@@ -62,10 +57,22 @@ final class Updater {
         }
     }
 
+    static func releaseInfo(_ data: Data) throws -> UpdateInfo {
+        let release = try JSONDecoder().decode(GHRelease.self, from: data)
+        guard let build = buildNumber(from: release.tag_name),
+              let dmg = release.assets.first(where: { $0.name.lowercased().hasSuffix(".dmg") }),
+              let url = URL(string: dmg.browser_download_url), url.scheme == "https", url.host == "github.com",
+              url.path.hasPrefix("/peerjuelich/mango-loom-updates/releases/download/\(release.tag_name)/")
+        else { throw URLError(.badServerResponse) }
+        return UpdateInfo(version: versionString(from: release.tag_name), build: build,
+                          url: dmg.browser_download_url, notes: release.body)
+    }
+
     /// Parse "v1.2-b3" → build 3.
     static func buildNumber(from tag: String) -> Int? {
-        guard let r = tag.range(of: "-b") else { return nil }
-        return Int(tag[r.upperBound...].prefix(while: { $0.isNumber }))
+        guard tag.range(of: #"^v[0-9]+(\.[0-9]+)*-b[0-9]+$"#, options: .regularExpression) != nil,
+              let r = tag.range(of: "-b") else { return nil }
+        return Int(tag[r.upperBound...])
     }
     /// Parse "v1.2-b3" → "1.2".
     static func versionString(from tag: String) -> String {
@@ -75,8 +82,16 @@ final class Updater {
         return s
     }
 
+    private(set) var installing = false
+    var canInstall: () -> Bool = { true }
+
     func install(_ info: UpdateInfo) {
-        Task { await performInstall(info) }
+        guard !installing, canInstall() else { return }
+        installing = true
+        Task {
+            defer { installing = false }
+            await performInstall(info)
+        }
     }
 
     // MARK: Install pipeline
@@ -96,14 +111,23 @@ final class Updater {
         do {
             guard let url = URL(string: info.url) else { throw UpdateError.badURL }
             onStatus?("Downloading \(info.version)…")
-            let (tmp, _) = try await URLSession.shared.download(from: url)
-            let dmg = FileManager.default.temporaryDirectory.appendingPathComponent("MangoLoomUpdate.dmg")
-            try? FileManager.default.removeItem(at: dmg)
+            let (tmp, response) = try await URLSession.shared.download(from: url)
+            guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+            let dmg = FileManager.default.temporaryDirectory.appendingPathComponent("MangoLoom-\(UUID()).dmg")
+            defer { try? FileManager.default.removeItem(at: dmg) }
             try FileManager.default.moveItem(at: tmp, to: dmg)
 
             onStatus?("Verifying…")
             let staged = try Self.extractApp(fromDMG: dmg)
-            guard Self.verifyTeam(staged) else { throw UpdateError.untrusted }
+            guard Self.verifyTeam(staged) else {
+                try? FileManager.default.removeItem(at: staged)
+                throw UpdateError.untrusted
+            }
+            guard canInstall() else {
+                try? FileManager.default.removeItem(at: staged)
+                onStatus?("Update paused. Check again after your work finishes.")
+                return
+            }
 
             onStatus?("Installing… the app will relaunch")
             try Self.scheduleSwap(stagedApp: staged, dest: Bundle.main.bundleURL)
@@ -127,8 +151,7 @@ final class Updater {
         guard let app = apps.first(where: { $0.pathExtension == "app" }) else { throw UpdateError.noApp }
 
         let staged = FileManager.default.temporaryDirectory
-            .appendingPathComponent("MangoLoomUpdate.app")
-        try? FileManager.default.removeItem(at: staged)
+            .appendingPathComponent("MangoLoomUpdate-\(UUID()).app")
         guard run("/usr/bin/ditto", [app.path, staged.path]) == 0 else { throw UpdateError.noApp }
         return staged
     }
@@ -136,42 +159,49 @@ final class Updater {
     /// Confirm the staged app is code-signed by our Team ID before installing.
     nonisolated static func verifyTeam(_ app: URL) -> Bool {
         let out = capture("/usr/bin/codesign", ["-dv", "--verbose=4", app.path])
-        guard out.contains("TeamIdentifier=\(teamID)") else { return false }
+        let lines = out.components(separatedBy: .newlines)
+        guard lines.contains("TeamIdentifier=\(teamID)"),
+              lines.contains("Identifier=com.mangoloom.recorder") else { return false }
         return run("/usr/bin/codesign", ["--verify", "--deep", "--strict", app.path]) == 0
     }
 
-    /// Write + launch a detached script that waits for us to quit, swaps the
-    /// bundle, and relaunches the new version.
+    /// All paths are passed as arguments. Prepare a complete copy beside the
+    /// destination before moving the old bundle, and roll back a failed rename.
+    nonisolated static let swapCommands = """
+    set -eu
+    SRC="$1"
+    DEST="$2"
+    STAGE="$(/usr/bin/mktemp -d "$(dirname "$DEST")/.mango-update.XXXXXXXX")"
+    if ! /usr/bin/ditto "$SRC" "$STAGE/new.app"; then
+        /bin/rm -rf "$STAGE"
+        exit 1
+    fi
+    /bin/mv "$DEST" "$STAGE/previous.app"
+    if ! /bin/mv "$STAGE/new.app" "$DEST"; then
+        /bin/mv "$STAGE/previous.app" "$DEST"
+        exit 1
+    fi
+    /bin/rm -rf "$STAGE/previous.app"
+    /bin/rmdir "$STAGE"
+    """
+
     nonisolated static func scheduleSwap(stagedApp: URL, dest: URL) throws {
-        let pid = ProcessInfo.processInfo.processIdentifier
-        let script = FileManager.default.temporaryDirectory.appendingPathComponent("mlupd-swap.sh")
-        let body = """
-        #!/bin/bash
-        PID="\(pid)"
-        SRC="\(stagedApp.path)"
-        DEST="\(dest.path)"
-        while kill -0 "$PID" 2>/dev/null; do sleep 0.3; done
-        sleep 0.4
-        # Never leave the user app-less: if removing the old bundle fails
-        # (e.g. App Management denies /Applications), relaunch the OLD app
-        # and surface the failure in the log instead of dying silently.
-        if ! rm -rf "$DEST" 2>>/tmp/mangoloom-update.log; then
-            echo "UPDATE FAILED: cannot remove $DEST (App Management? ownership?)" >>/tmp/mangoloom-update.log
-            /usr/bin/open "$DEST"
-            exit 1
-        fi
-        if ! /usr/bin/ditto "$SRC" "$DEST"; then
-            echo "UPDATE FAILED: ditto $SRC -> $DEST" >>/tmp/mangoloom-update.log
-            exit 1
-        fi
-        /usr/bin/xattr -dr com.apple.quarantine "$DEST" 2>/dev/null
-        /usr/bin/open "$DEST"
-        """
-        try body.write(to: script, atomically: true, encoding: .utf8)
-        // Launch fully detached so it survives our termination.
+        guard dest.pathExtension == "app", stagedApp != dest else { throw UpdateError.noApp }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/bash")
-        p.arguments = ["-c", "nohup bash \"\(script.path)\" >/tmp/mangoloom-update.log 2>&1 &"]
+        let script = """
+        while kill -0 "$3" 2>/dev/null; do sleep 0.3; done
+        (
+        \(swapCommands)
+        )
+        if [ "$?" = 0 ]; then /bin/rm -rf "$1"; fi
+        /usr/bin/open "$2"
+        """
+        p.arguments = ["-c", script, "mango-update", stagedApp.path, dest.path,
+                       String(ProcessInfo.processInfo.processIdentifier)]
+        p.standardInput = FileHandle.nullDevice
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
         try p.run()
     }
 

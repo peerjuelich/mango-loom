@@ -27,6 +27,7 @@ final class TeleprompterView: NSView {
         scroll.scrollerStyle = .overlay
         scroll.verticalScrollElasticity = .none
 
+        text.wantsLayer = true
         text.isEditable = false
         text.isSelectable = false
         text.drawsBackground = false
@@ -69,8 +70,12 @@ final class TeleprompterView: NSView {
     }
 
     func setFontSize(_ pt: CGFloat) {
+        guard fontSize != pt else { return }
+        let position = progress
         fontSize = pt
         setScript(text.string)
+        offset = position * maxOffset
+        apply()
     }
 
     func setMirror(_ on: Bool) {
@@ -109,13 +114,14 @@ final class TeleprompterView: NSView {
     @discardableResult
     func step(_ dy: CGFloat) -> Bool {
         guard maxOffset > 0 else { return false }
-        offset = min(maxOffset, offset + dy)
+        offset = max(0, min(maxOffset, offset + dy))
         apply()
         return offset < maxOffset
     }
 
     private func apply() {
         // flipped document: larger y = further down
+        offset = min(maxOffset, offset)
         let flipped = text.isFlipped
         let y = flipped ? offset : (maxOffset - offset)
         scroll.contentView.scroll(to: NSPoint(x: 0, y: y))

@@ -1,0 +1,23 @@
+{
+  "name": "mango-loom-share-server",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Minimal, self-hostable share-link server for Mango Loom (Cloudflare Worker + R2 + D1).",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "setup": "node scripts/setup-dev.mjs",
+    "dev": "node scripts/setup-dev.mjs && wrangler dev --local --ip 127.0.0.1 --port 8787 --test-scheduled --var REGISTRATION_MODE:open",
+    "test": "node --test --test-concurrency=1 --test-timeout=300000 \"test/*.test.mjs\"",
+    "types": "wrangler types",
+    "test:swift": "node test/swift-integration.mjs",
+    "test:browser": "node test/browser-playback.mjs",
+    "test:all": "npm test && npm run test:swift && npm run test:browser"
+  },
+  "devDependencies": {
+    "wrangler": "^4.169.1"
+  },
+  "engines": {
+    "node": ">=22.12.0"
+  }
+}

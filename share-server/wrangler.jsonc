@@ -1,0 +1,56 @@
+// Mango Loom share server — Cloudflare Worker + private R2 bucket + D1.
+//
+// Nothing here is deployed by the repo. `npm run dev` runs everything locally
+// (miniflare emulates R2 and D1 on disk under .wrangler/). For a production
+// deployment see ../docs/SHARING.md — you need your own Cloudflare account.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "mango-loom-share",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-29",
+  "compatibility_flags": ["nodejs_compat"],
+
+  // The bucket is bound to the Worker only. It has no public access and no
+  // r2.dev URL: every byte goes through the signed, revocable /m/ route.
+  "r2_buckets": [
+    { "binding": "VIDEOS", "bucket_name": "mango-loom-shares" }
+  ],
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "mango-loom-shares",
+      // Replace with the id printed by `wrangler d1 create mango-loom-shares`
+      // before deploying. Local dev does not need a real id.
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+
+  // Hourly: delete expired videos, abort abandoned uploads, purge tombstones.
+  "triggers": { "crons": ["17 * * * *"] },
+
+  // Limits are enforced by the server, not the app. All sizes in MB (10^6).
+  "vars": {
+    "MAX_UPLOAD_MB": "250",              // one shared video; the app makes a 1080p30 web copy (~5 min of very busy video, usually 25+ min of normal screen content)
+    "PART_SIZE_MB": "8",                 // upload chunk; R2 needs >= 5 MiB
+    "LINK_TTL_DAYS": "30",               // link + file are deleted after this
+    "MAX_VIDEOS_PER_UPLOADER": "25",     // live links per app install
+    "MAX_STORAGE_MB_PER_UPLOADER": "1000",
+    "TOTAL_STORAGE_LIMIT_MB": "9000",    // stays inside R2's 10 GB free tier
+    "PLAYBACK_URL_TTL_SECONDS": "600",   // signed media URLs; the page refreshes them
+    "ABANDONED_UPLOAD_HOURS": "24",      // unfinished uploads are aborted after this
+    "TOMBSTONE_RETENTION_DAYS": "30",    // how long a "this link was revoked" record stays
+    // "open": any app can register. "code": registration needs the
+    // REGISTRATION_CODE secret (an invite code you hand out). If "code" and the
+    // secret is missing, registration is closed.
+    "REGISTRATION_MODE": "code"
+  },
+  // Secrets (never in this file): PLAYBACK_SECRET (required), REGISTRATION_CODE.
+  // Locally they come from .dev.vars, created by `npm run setup`.
+
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1,
+    "traces": { "enabled": true, "head_sampling_rate": 0.1 }
+  }
+}

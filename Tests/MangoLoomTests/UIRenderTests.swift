@@ -1,0 +1,94 @@
+import AppKit
+import SwiftUI
+import XCTest
+@testable import MangoLoom
+
+/// Renders the new Library preview / sharing UI offscreen to PNGs, so it can be
+/// looked at without launching the app. Off by default:
+///   MANGO_RENDER_UI=/some/dir swift test --filter UIRenderTests
+@MainActor
+final class UIRenderTests: XCTestCase {
+    func testRenderSharingUI() async throws {
+        guard let out = ProcessInfo.processInfo.environment["MANGO_RENDER_UI"] else {
+            throw XCTSkip("set MANGO_RENDER_UI=<dir> to render")
+        }
+        let outDir = URL(fileURLWithPath: out, isDirectory: true)
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+        let dir = makeTempDir()
+        let suite = "MangoLoomTests.ui.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        addTeardownBlock { UserDefaults().removePersistentDomain(forName: suite) }
+        let server = FakeShareServer()
+        let share = ShareCoordinator(store: ShareStore(directory: dir.appendingPathComponent("state"),
+                                                       cacheDirectory: dir.appendingPathComponent("cache")),
+                                     defaults: defaults,
+                                     makeAPI: { _ in FakeShareAPI(server: server) },
+                                     copyToClipboard: { _ in })
+        share.retryBackoff = { _ in 0 }
+        let library = LibraryModel()
+        let saver = MP4SaveController()
+
+        var o = SyntheticRecording.Options(); o.seconds = 2
+        let rec = try await SyntheticRecording.make(in: dir.appendingPathComponent("rec"), name: "Mango Loom 2026-11-29 at 14.02.11.mov", o)
+        let item = Recording(url: rec, date: Date())
+        library.durations[rec] = "0:02"
+        func detail() -> some View {
+            RecordingDetailView(recording: item, library: library, saver: saver, share: share).padding(20).frame(width: 760)
+        }
+
+        // 1. Fresh: sharing not set up.
+        try await render(detail(), "1-detail-not-configured", outDir)
+
+        // 2. Configured, idle (consent text).
+        share.serverAddress = "https://share.example.com"
+        try await render(detail(), "2-detail-consent", outDir)
+
+        // 3. Save as MP4 done + link ready.
+        saver.export(rec, to: dir.appendingPathComponent("Mango Loom 2026-11-29 at 14.02.11.mp4"))
+        for _ in 0..<200 { if case .exporting = saver.phase(for: rec) { try await Task.sleep(nanoseconds: 50_000_000) } else if case .idle = saver.phase(for: rec) { try await Task.sleep(nanoseconds: 50_000_000) } else { break } }
+        await share.shareAndWait(rec)
+        try await render(detail(), "3-detail-saved-and-shared", outDir)
+
+        // 4. Upload failure message.
+        let rec2 = try await SyntheticRecording.make(in: dir.appendingPathComponent("rec2"), name: "Mango Loom failed upload.mov", o)
+        await server.setFailures([1: 99])
+        share.maxPartAttempts = 1
+        await share.shareAndWait(rec2)
+        try await render(RecordingDetailView(recording: Recording(url: rec2, date: Date()), library: library, saver: saver, share: share)
+            .padding(20).frame(width: 760), "4-detail-upload-failed", outDir)
+
+        // 5. Shared Links pane + 6. Settings ▸ Sharing.
+        await share.refreshLinks()
+        try await render(SharedLinksPane(share: share).frame(width: 760, height: 360), "5-shared-links", outDir)
+        await share.testConnection()
+        try await render(SharingSettingsSection(share: share).padding(20).frame(width: 600), "6-settings-sharing", outDir)
+    }
+
+    func testRenderPermissionWarnings() async throws {
+        guard let out = ProcessInfo.processInfo.environment["MANGO_RENDER_UI"] else {
+            throw XCTSkip("set MANGO_RENDER_UI=<dir> to render")
+        }
+        let model = AppModel()
+        model.screenAccessMissing = true
+        model.micAccessDenied = true
+        model.statusMessage = "Screen Recording is off for Mango Loom — turn it on in System Settings ▸ Privacy & Security ▸ Screen Recording, then quit and reopen Mango Loom."
+        try await render(ControlPanelView(model: model).frame(width: 380), "7-record-permissions",
+                         URL(fileURLWithPath: out, isDirectory: true))
+    }
+
+    private func render<V: View>(_ view: V, _ name: String, _ dir: URL) async throws {
+        let host = NSHostingView(rootView: view.background(Color(nsColor: .windowBackgroundColor)))
+        let size = host.fittingSize
+        host.frame = NSRect(origin: .zero, size: NSSize(width: max(size.width, 100), height: max(size.height, 100)))
+        // Offscreen, never ordered front: nothing is shown and nothing is activated.
+        let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        try await Task.sleep(nanoseconds: 400_000_000)
+        let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: rep)
+        let png = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+        try png.write(to: dir.appendingPathComponent("\(name).png"))
+        window.contentView = nil
+    }
+}

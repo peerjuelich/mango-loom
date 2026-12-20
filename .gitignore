@@ -1,0 +1,31 @@
+.build/
+build/
+.DS_Store
+*.xcodeproj
+.swiftpm/
+
+# Private / local-only
+local.env
+local.env.*
+.env
+.env.*
+/release.sh
+/MANGO_LOOM_SPEC.md
+*.key
+*.pem
+*.log
+*.mov
+*.mp4
+*.m4a
+.updates-repo/
+dist/
+*.p12
+*.cer
+*.mobileprovision
+*.dmg
+
+# Share server (local dev)
+node_modules/
+.wrangler/
+.dev.vars
+.dev.vars.*

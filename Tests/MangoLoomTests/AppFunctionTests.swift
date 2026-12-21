@@ -6,6 +6,87 @@ import XCTest
 
 @MainActor
 final class AppFunctionTests: XCTestCase {
+    func testAreaCloseAfterRecordingClearsThePickerWithoutInterceptingOtherClicks() throws {
+        let model = AppModel()
+        model.captureMode = .area
+        model.captureRegion = CaptureRegion(displayID: 1, rect: CGRect(x: 0, y: 0, width: 500, height: 300))
+        let indicator = RegionIndicatorWindow { model.dismissCaptureArea() }
+        let button = indicator.closeButton
+        let panel = try XCTUnwrap(button.window)
+        XCTAssertTrue(indicator.ignoresMouseEvents)
+        XCTAssertFalse(panel.ignoresMouseEvents)
+        XCTAssertTrue(panel.styleMask.contains(.nonactivatingPanel))
+        XCTAssertTrue(button.acceptsFirstMouse(for: nil))
+        var changes: [CaptureMode] = []
+        model.onCaptureModeChange = { changes.append($0) }
+        for phase in [RecordingPhase.recording, .paused] {
+            model.phase = phase
+            indicator.setRecording(true)
+            XCTAssertFalse(button.isEnabled)
+            model.dismissCaptureArea()
+            XCTAssertNotNil(model.captureRegion)
+        }
+        model.phase = .idle
+        indicator.setRecording(false)
+        XCTAssertTrue(button.isEnabled)
+        button.performClick(nil)
+        XCTAssertEqual(changes, [.fullScreen])
+        XCTAssertNil(model.captureRegion)
+        XCTAssertEqual(model.areaSummary, "Entire screen")
+        XCTAssertFalse(panel.isVisible)
+    }
+
+    func testClosingAreaCancelsPositioningButCannotChangePendingCapture() {
+        let model = AppModel()
+        model.captureMode = .area
+        model.captureRegion = .init(displayID: 1, rect: CGRect(x: 0, y: 0, width: 500, height: 300))
+        model.isStarting = true
+        model.dismissCaptureArea()
+        XCTAssertNotNil(model.captureRegion)
+        model.isStarting = false
+        model.armed = true
+        model.requestCancelArm = { [weak model] in model?.armed = false }
+        model.dismissCaptureArea()
+        XCTAssertFalse(model.armed)
+        XCTAssertNil(model.captureRegion)
+    }
+
+    func testCloseButtonFitsOnSecondaryDisplayAndSmallSelection() {
+        let visible = NSRect(x: -1400, y: 45, width: 1400, height: 855)
+        let small = NSRect(x: -1400, y: 0, width: 16, height: 16)
+        XCTAssertTrue(visible.contains(RegionIndicatorWindow.closeFrame(for: small, visibleFrame: visible)))
+        let area = NSRect(x: -1300, y: 130, width: 960, height: 600)
+        let frame = RegionIndicatorWindow.closeFrame(for: area, visibleFrame: visible)
+        XCTAssertEqual(frame.maxX, area.maxX - 4)
+        XCTAssertEqual(frame.maxY, area.maxY - 4)
+    }
+
+    func testBubbleAndControlsCanJoinAnotherAppsFullScreenSpace() {
+        let bubble = CameraBubbleWindow(previewLayer: AVCaptureVideoPreviewLayer())
+        let pill = BubbleControlsWindow(onMenu: {}, onStart: {}, onPrimary: {}, onRetake: {}, onStop: {})
+        for panel in [bubble, pill] as [NSPanel] {
+            XCTAssertTrue(panel.collectionBehavior.contains([.canJoinAllApplications, .canJoinAllSpaces, .fullScreenAuxiliary]))
+            XCTAssertTrue(panel.styleMask.contains(.nonactivatingPanel))
+            XCTAssertFalse(panel.hidesOnDeactivate)
+            XCTAssertFalse(panel.canBecomeKey)
+        }
+        XCTAssertGreaterThan(pill.level.rawValue, bubble.level.rawValue)
+        let model = AppModel()
+        XCTAssertFalse(model.wantsCameraBubble)
+        model.armed = true
+        XCTAssertTrue(model.wantsCameraBubble)
+        model.armed = false
+        for phase in [RecordingPhase.recording, .paused] {
+            model.phase = phase
+            XCTAssertTrue(model.wantsCameraBubble)
+        }
+        model.bubbleEnabled = false
+        XCTAssertFalse(model.wantsCameraBubble)
+        model.phase = .idle
+        model.bubbleEnabled = true
+        XCTAssertFalse(model.wantsCameraBubble)
+    }
+
     func testRegionMustStillFitTheSelectedDisplay() {
         let region = CaptureRegion(displayID: 7, rect: CGRect(x: 40, y: 60, width: 800, height: 600))
         XCTAssertTrue(region.fits(display: 7, width: 1280, height: 720))

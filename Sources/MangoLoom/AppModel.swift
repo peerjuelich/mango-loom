@@ -113,8 +113,20 @@ final class AppModel: ObservableObject {
     var openScreenSettings: (() -> Void)?
 
     // Capture area
-    @Published var captureMode: CaptureMode = .fullScreen { didSet { onCaptureModeChange?(captureMode) } }
+    @Published var captureMode: CaptureMode = .fullScreen {
+        didSet {
+            if captureMode == .fullScreen { captureRegion = nil }
+            onCaptureModeChange?(captureMode)
+        }
+    }
     @Published var captureRegion: CaptureRegion?
+
+    func dismissCaptureArea() {
+        guard captureMode == .area, !isStarting, !isActive else { return }
+        // A pending Start must not silently expand from the chosen area to the whole screen.
+        if armed { requestCancelArm?() }
+        captureMode = .fullScreen
+    }
 
     // Meeting mode: record the meeting (screen + system audio + mic), no camera bubble.
     @Published var meetingMode = false { didSet { onMeetingModeChange?(meetingMode) } }
@@ -168,6 +180,7 @@ final class AppModel: ObservableObject {
     var isRecording: Bool { phase == .recording }
     var isPaused: Bool { phase == .paused }
     var isActive: Bool { phase != .idle }
+    var wantsCameraBubble: Bool { bubbleEnabled && (armed || isStarting || isActive) }
 
     // Wired by AppDelegate
     var onCameraChange: ((String) -> Void)?

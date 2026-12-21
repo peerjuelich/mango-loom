@@ -76,6 +76,35 @@ final class UIRenderTests: XCTestCase {
                          URL(fileURLWithPath: out, isDirectory: true))
     }
 
+    func testRenderAreaCloseButton() throws {
+        guard let out = ProcessInfo.processInfo.environment["MANGO_RENDER_UI"] else {
+            throw XCTSkip("set MANGO_RENDER_UI=<dir> to render")
+        }
+        let dir = URL(fileURLWithPath: out, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let indicator = RegionIndicatorWindow {}
+        let area = NSRect(x: 0, y: 0, width: 420, height: 180)
+        indicator.setFrame(area, display: false)
+        let button = indicator.closeButton
+        let frame = RegionIndicatorWindow.closeFrame(for: area, visibleFrame: area)
+        button.window?.setFrame(frame, display: false)
+        XCTAssertEqual(button.bounds.size, frame.size)
+        let view = try XCTUnwrap(indicator.contentView)
+        let sample = NSImage(size: area.size, flipped: false) { _ in
+            view.displayIgnoringOpacity(view.bounds, in: NSGraphicsContext.current!)
+            NSGraphicsContext.saveGraphicsState()
+            let offset = NSAffineTransform()
+            offset.translateX(by: frame.minX, yBy: frame.minY)
+            offset.concat()
+            button.displayIgnoringOpacity(button.bounds, in: NSGraphicsContext.current!)
+            NSGraphicsContext.restoreGraphicsState()
+            return true
+        }
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(data: XCTUnwrap(sample.tiffRepresentation)))
+        let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+        try png.write(to: dir.appendingPathComponent("11-recording-area.png"))
+    }
+
     func testRenderSmallWindowAndLiveControls() async throws {
         guard let out = ProcessInfo.processInfo.environment["MANGO_RENDER_UI"] else {
             throw XCTSkip("set MANGO_RENDER_UI=<dir> to render")

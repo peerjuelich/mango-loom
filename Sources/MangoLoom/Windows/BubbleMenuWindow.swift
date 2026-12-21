@@ -130,7 +130,7 @@ final class BubbleMenuWindow: NSPanel {
         hasShadow = true
         hidesOnDeactivate = false
         acceptsMouseMovedEvents = true
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        collectionBehavior = .recordingOverlay
         contentView = content
         content.onPick = { [weak self] in self?.dismiss() }
     }
@@ -163,7 +163,7 @@ final class BubbleMenuWindow: NSPanel {
         cat.isOpaque = false
         cat.hasShadow = false
         cat.hidesOnDeactivate = false
-        cat.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        cat.collectionBehavior = .recordingOverlay
         let cv = MenuCatcherView(); cv.onClick = { [weak self] in self?.dismiss() }
         cat.contentView = cv
         cat.orderFrontRegardless()

@@ -46,7 +46,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var recordMenuItem: NSMenuItem?
     private var finishMenuItem: NSMenuItem?
     private var timer: Timer?
-    private var bubbleHoverTimer: Timer?     // reveals on-camera controls only on hover while recording
+    private var spaceRefresh: Task<Void, Never>?
     private var pillHoverShown = false
     private var segmentStart: Date?
     private var clipDurations: [TimeInterval] = []
@@ -71,6 +71,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         reloadDevices()
         applyBubbleVisibilityAndLayout()
         observeDeviceChanges()
+        for event in [NSWorkspace.activeSpaceDidChangeNotification, NSWorkspace.didActivateApplicationNotification] {
+            NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(workspaceChanged(_:)),
+                                                               name: event, object: nil)
+        }
         // Rescue any recording left behind by a crash / kill mid-save.
         let pending = RecordingController.pendingSessions()
         if !pending.isEmpty {
@@ -402,7 +406,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         notesWindow = NotesWindow(model: model)
 
         // Selected-area outline (hidden until an area is chosen)
-        regionIndicator = RegionIndicatorWindow()
+        regionIndicator = RegionIndicatorWindow { [weak self] in
+            self?.model.dismissCaptureArea()
+        }
 
         // Post-recording "saved" card.
         savedPanel = SavedPanel(library: library)
@@ -456,32 +462,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         // Controls (the ● record button, then pause/stop) ride on the bubble while
         // positioning (armed) and throughout the recording.
-        if model.bubbleEnabled && (model.armed || model.isActive || model.isStarting) {
+        if shouldShowBubble {
             let bf = bubbleWindow.frame
             let cs = bubbleControls.pillSize
             bubbleControls.setFrame(
                 NSRect(x: bf.midX - cs.width / 2, y: bf.minY + 18,
                        width: cs.width, height: cs.height),
                 display: true)
-            updateBubbleControlsVisibility()
+            setPillShown(true)
         } else {
             setPillShown(false)
         }
     }
 
-    /// While positioning, the controls are always visible. During a recording they
-    /// reveal only when the pointer is over the camera — so a presentation stays a
-    /// clean face with no buttons on it.
-    private func updateBubbleControlsVisibility() {
-        guard bubbleWindow != nil,
-              model.bubbleEnabled, (model.armed || model.isActive || model.isStarting) else {
-            setPillShown(false); return
+    private var shouldShowBubble: Bool {
+        model.wantsCameraBubble && !presenterSession && !hiddenToDock && areaSelector == nil
+    }
+
+    // Keep the exact window admitted by ScreenCaptureKit and the user's drag position.
+    // AppKit can finish rearranging windows after the workspace notification.
+    @objc private func workspaceChanged(_ notification: Notification) {
+        spaceRefresh?.cancel()
+        guard shouldShowBubble, bubbleShown else { return }
+        restoreBubbleInSpace()
+        spaceRefresh = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+            self?.restoreBubbleInSpace()
         }
-        // Always show the controls while positioning or recording. Hover-reveal
-        // looked cleaner but hid Stop/Pause during a recording — and hover doesn't
-        // fire reliably over another app's full-screen space, which left no way to
-        // stop except the in-app button. Being able to stop always wins.
-        setPillShown(true)
+    }
+
+    private func restoreBubbleInSpace() {
+        guard shouldShowBubble, bubbleShown, !NSApp.isHidden else { return }
+        bubbleWindow.collectionBehavior = .recordingOverlay
+        bubbleControls.collectionBehavior = .recordingOverlay
+        bubbleWindow.orderFrontRegardless()
+        layoutBubbleAttachments()
     }
 
     private func setPillShown(_ shown: Bool) {
@@ -491,19 +506,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if shown != pillHoverShown { Log.write("PILL \(shown ? "shown" : "hidden")") }
         pillHoverShown = shown
         if shown { bubbleControls?.orderFrontRegardless() } else { bubbleControls?.orderOut(nil) }
-    }
-
-    private func startBubbleHover() {
-        guard bubbleHoverTimer == nil else { return }
-        bubbleHoverTimer = Timer.scheduledTimer(withTimeInterval: 0.12, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.updateBubbleControlsVisibility() }
-        }
-    }
-
-    private func stopBubbleHover() {
-        bubbleHoverTimer?.invalidate()
-        bubbleHoverTimer = nil
-        setPillShown(false)
     }
 
     // MARK: Hide / restore
@@ -553,7 +555,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// Re-apply the all-Spaces / full-screen-overlay collection behavior to every
     /// overlay window (needed after an activation-policy change).
     private func reassertOverlayBehavior() {
-        let behavior: NSWindow.CollectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        let behavior: NSWindow.CollectionBehavior = .recordingOverlay
         for window in [bubbleWindow, bubbleControls,
                        notesWindow, regionIndicator] as [NSWindow?] {
             window?.collectionBehavior = behavior
@@ -611,11 +613,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         model.onCaptureModeChange = { [weak self] mode in
             guard let self else { return }
-            if mode == .area {
-                if self.model.captureRegion == nil { self.presentAreaSelector() }
-            } else {
-                self.model.captureRegion = nil
-            }
+            if mode == .area, self.model.captureRegion == nil { self.presentAreaSelector() }
             self.updateRegionIndicator()
         }
         model.onMeetingModeChange = { [weak self] on in
@@ -929,8 +927,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // is built so it's baked in. Snap to the chosen corner only on the FIRST
         // show of a session — after that keep wherever the user dragged it, so
         // pausing/stopping never yanks it back to the corner.
-        let show = model.bubbleEnabled && (model.armed || model.isActive || model.isStarting)
-        if show {
+        if shouldShowBubble {
             if !bubbleShown {
                 // Snap onto the display that will actually be recorded — for an
                 // area recording on a second monitor the bubble must live there,
@@ -944,14 +941,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                                    on: target)
                 bubbleShown = true
             }
-            bubbleWindow.orderFront(nil)
+            bubbleWindow.orderFrontRegardless()
             camera.startIfNeeded()
-            startBubbleHover()
             Log.write("BUBBLE shown — win=\(bubbleWindow.windowNumber) size=\(model.bubbleSize) camActive=\(!model.selectedCameraID.isEmpty)")
         } else {
             bubbleWindow.orderOut(nil)
             bubbleShown = false
-            stopBubbleHover()
+            spaceRefresh?.cancel()
             if !editableSession { camera.stop() } // finishEditable waits for the file first
             Log.write("BUBBLE hidden")
         }
@@ -1046,7 +1042,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// Show/hide the persistent outline of the selected recording area.
     private func updateRegionIndicator() {
         guard let regionIndicator else { return }
-        if model.captureMode == .area, let region = model.captureRegion,
+        if !hiddenToDock, areaSelector == nil, model.captureMode == .area, let region = model.captureRegion,
            let frame = globalRect(for: region) {
             regionIndicator.show(at: frame)
         } else {
@@ -1156,6 +1152,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         recordingMicID = model.selectedMicID
         pendingMicRebind = false
         model.isStarting = true
+        regionIndicator.setRecording(true)
         model.armed = false
         model.statusMessage = "Preparing…"
         applyBubbleVisibilityAndLayout()   // reveal the camera face so the capture filter includes it
@@ -1190,6 +1187,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         recordingMicID = model.selectedMicID
         pendingMicRebind = false
         model.isStarting = true
+        regionIndicator.setRecording(true)
         model.armed = false
         model.presenterShowingScreen = false
         model.teleprompterRunning = false

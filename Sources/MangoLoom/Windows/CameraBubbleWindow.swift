@@ -2,6 +2,12 @@ import AppKit
 import AVFoundation
 import QuartzCore
 
+extension NSWindow.CollectionBehavior {
+    // A regular Dock app needs to opt into other applications' full-screen Spaces.
+    static let recordingOverlay: Self = [.canJoinAllApplications, .canJoinAllSpaces,
+                                          .fullScreenAuxiliary, .stationary]
+}
+
 /// The view that hosts the camera preview layer, masked to a circle or a
 /// rounded rectangle with a soft ring. Click to reveal the control panel;
 /// drag to move the bubble.
@@ -160,7 +166,7 @@ final class CameraBubbleWindow: NSPanel {
         hasShadow = true
         isMovableByWindowBackground = false   // we handle dragging ourselves
         hidesOnDeactivate = false
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        collectionBehavior = .recordingOverlay
         contentView = bubbleView
     }
 

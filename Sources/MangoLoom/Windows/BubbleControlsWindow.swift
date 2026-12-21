@@ -147,7 +147,7 @@ final class BubbleControlsWindow: NSPanel {
         isOpaque = false
         hasShadow = true
         hidesOnDeactivate = false
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        collectionBehavior = .recordingOverlay
         contentView = view
     }
 

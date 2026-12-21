@@ -100,7 +100,7 @@ final class ShareCoordinator: ObservableObject {
         guard let r = record(for: recording) else { return .idle }
         switch r.status {
         case .ready:
-            if let s = r.url, let u = ShareServerAddress.watchURL(s), (r.expiresDate ?? .distantPast) > Date() { return .ready(u) }
+            if r.passwordProtected == true, let s = r.url, let u = ShareServerAddress.watchURL(s), (r.expiresDate ?? .distantPast) > Date() { return .ready(u) }
             return .idle
         case .failed, .preparing, .uploading:
             return .failed(r.lastError ?? "The last upload didn't finish. Retry to continue where it stopped.")
@@ -121,28 +121,28 @@ final class ShareCoordinator: ObservableObject {
             return
         }
         copyToClipboard(link.absoluteString)
-        lastMessage = "Link copied. Anyone with the link can watch."
+        lastMessage = "Private link copied. Share the password separately."
     }
 
     // MARK: - Share
 
     /// Explicit user action. Starts (or resumes) an upload, or copies the
     /// existing link again if this recording already has a live one.
-    func share(_ recording: URL) {
+    func share(_ recording: URL, access: ShareAccess) {
         guard tasks[recording] == nil else { return }
         let address = serverAddress
         let task = Task { [weak self] in
             guard let self else { return }
             defer { self.tasks[recording] = nil }
             guard self.serverAddress == address else { return }
-            await self.runShare(recording)
+            await self.runShare(recording, access: access)
         }
         tasks[recording] = task
     }
 
     /// Await a share (tests, and the integration flow).
-    func shareAndWait(_ recording: URL) async {
-        share(recording)
+    func shareAndWait(_ recording: URL, access: ShareAccess) async {
+        share(recording, access: access)
         await tasks[recording]?.value
     }
 
@@ -150,7 +150,8 @@ final class ShareCoordinator: ObservableObject {
         tasks[recording]?.cancel()
     }
 
-    private func runShare(_ recording: URL) async {
+    private func runShare(_ recording: URL, access: ShareAccess) async {
+        guard access.valid else { fail(recording, nil, ShareError.invalidAccess.localizedDescription); return }
         let key = recording.standardizedFileURL.path
         let base: URL
         do {
@@ -178,6 +179,7 @@ final class ShareCoordinator: ObservableObject {
         } else {
             rec = ShareRecord(recordingPath: key, serverOrigin: origin, clientRef: UUID().uuidString, status: .preparing)
         }
+        rec.ttlSeconds = access.ttlSeconds
         rec.status = .preparing
         rec.lastError = nil
         store.save(rec)
@@ -185,9 +187,13 @@ final class ShareCoordinator: ObservableObject {
         lastMessage = nil
 
         do {
-            let token = try await ensureToken(api: api, origin: origin)
-            try Task.checkCancellation()
             let config = try await api.config()
+            guard config.privateLinks == true else { throw ShareError.outdatedServer }
+            guard Double(access.ttlSeconds) <= config.linkTtlDays * 86_400 else {
+                throw ShareError.server(status: 400, code: "invalid_expiry", message: "Choose an expiry of up to \(Self.daysText(config.linkTtlDays)).")
+            }
+            try Task.checkCancellation()
+            let token = try await ensureToken(api: api, origin: origin)
 
             // 2. The web MP4 copy (reused across retries so parts line up).
             let upload = store.cachedUpload(for: rec.clientRef)
@@ -211,7 +217,8 @@ final class ShareCoordinator: ObservableObject {
             var video: RemoteVideo
             do {
                 video = try await api.createVideo(token: token, clientRef: rec.clientRef, title: title, sizeBytes: size,
-                                                  durationSeconds: duration, restart: restart)
+                                                  durationSeconds: duration, restart: restart,
+                                                  proof: try await access.proof(for: rec.clientRef), ttlSeconds: access.ttlSeconds)
             } catch let e as ShareError where e.code == "link_gone" {
                 // That link was revoked/expired elsewhere: this is a new share.
                 let oldUpload = upload
@@ -220,9 +227,11 @@ final class ShareCoordinator: ObservableObject {
                 store.save(rec)
                 try? FileManager.default.moveItem(at: oldUpload, to: store.cachedUpload(for: rec.clientRef))
                 video = try await api.createVideo(token: token, clientRef: rec.clientRef, title: title, sizeBytes: size,
-                                                  durationSeconds: duration, restart: false)
+                                                  durationSeconds: duration, restart: false,
+                                                  proof: try await access.proof(for: rec.clientRef), ttlSeconds: access.ttlSeconds)
             }
-            guard video.clientRef == rec.clientRef, !video.id.isEmpty,
+            guard video.passwordProtected == true, video.ttlSeconds == access.ttlSeconds,
+                  video.clientRef == rec.clientRef, !video.id.isEmpty,
                   video.status == "ready" || video.status == "uploading" else { throw ShareError.invalidResponse }
             rec.videoID = video.id
             rec.url = video.url
@@ -237,10 +246,12 @@ final class ShareCoordinator: ObservableObject {
                 try Task.checkCancellation()
                 video = try await api.complete(token: token, videoID: video.id)
             }
-            guard video.status == "ready", video.id == rec.videoID,
+            guard video.passwordProtected == true, video.ttlSeconds == access.ttlSeconds,
+                  video.status == "ready", video.id == rec.videoID,
                   video.clientRef == rec.clientRef, video.watchURL != nil else { throw ShareError.invalidResponse }
 
             // 5. Done: copy the link, forget the temporary copy.
+            rec.passwordProtected = true
             rec.status = .ready
             rec.url = video.url
             rec.expiresAt = video.expiresAt
@@ -249,7 +260,7 @@ final class ShareCoordinator: ObservableObject {
             copyToClipboard(video.url)
             phases[recording] = nil
             let exp = video.expiresDate.map { " until \(Self.dateText($0))" } ?? ""
-            lastMessage = "Link copied. Anyone with the link can watch\(exp)."
+            lastMessage = "Private link copied. Available\(exp). Share the password separately."
             Log.write("SHARE ready — \(recording.lastPathComponent) video=\(video.id) size=\(size / 1_000_000) MB")
             Task { await refreshLinks() }
         } catch is CancellationError {
@@ -421,16 +432,17 @@ final class ShareCoordinator: ObservableObject {
             let base = try ShareServerAddress.validate(serverAddress)
             let c = try await makeAPI(base).config()
             guard baseURL == base else { return }
+            guard c.privateLinks == true else { throw ShareError.outdatedServer }
             serverConfig = c
             let mb = c.maxUploadBytes / 1_000_000
-            connectionMessage = "Connected. Up to \(mb) MB per video, links last \(Self.daysText(c.linkTtlDays)), up to \(c.maxVideosPerUploader) live links."
+            connectionMessage = "Connected. Up to \(mb) MB per video, links last up to \(Self.daysText(c.linkTtlDays)), up to \(c.maxVideosPerUploader) live links."
         } catch {
             connectionMessage = error.localizedDescription
         }
     }
 
     static func dateText(_ d: Date) -> String {
-        let f = DateFormatter(); f.dateStyle = .medium; f.timeStyle = .none
+        let f = DateFormatter(); f.dateStyle = .medium; f.timeStyle = .short
         return f.string(from: d)
     }
 

@@ -1,11 +1,12 @@
 // @ts-check
+import { lockedPage, authorized, unlock } from "./private.js";
 /**
  * Mango Loom share server.
  *
  * - The app uploads an MP4 in fixed-size parts (resumable; retries never
  *   create a second link because creation is idempotent on the app's
  *   `clientRef`).
- * - Anyone with the link (`/v/<slug>`) can watch in a browser, no account.
+ * - Viewers need the link and a separate password.
  *   The page gets a short-lived signed media URL (`/m/<slug>?e=&s=`); every
  *   media request also re-checks the database, so revoking a link stops
  *   playback immediately, and a leaked media URL dies within minutes anyway.
@@ -51,6 +52,7 @@ function limits(env) {
 
 /** @param {Env} env */
 function registrationMode(env) {
+  if (env.REGISTRATION_MODE === "closed") return "closed";
   if ((env.REGISTRATION_MODE || "code") === "open") return "open";
   return env.REGISTRATION_CODE ? "code" : "closed";
 }
@@ -109,10 +111,16 @@ async function route(request, env, url) {
   if (pathname === "/api/register" && m === "POST") return register(request, env);
 
   if ((match = pathname.match(/^\/v\/([A-Za-z0-9_-]{16,64})$/)) && (m === "GET" || m === "HEAD")) {
-    return playerPage(env, url, match[1]);
+    return playerPage(request, env, url, match[1]);
+  }
+  if ((match = pathname.match(/^\/v\/([A-Za-z0-9_-]{16,64})$/)) && m === "POST") {
+    const found = await videoBySlug(env, match[1]);
+    if (!found.v) return mediaError(found.state === "gone" ? 410 : 404, "Recording unavailable.");
+    const { proof } = await readJSON(request, 1024);
+    return unlock(request, env, url, found.v, proof, msg => hmac(env, msg), secretEquals);
   }
   if ((match = pathname.match(/^\/api\/play\/([A-Za-z0-9_-]{16,64})$/)) && m === "GET") {
-    return playbackInfo(env, url, match[1]);
+    return playbackInfo(request, env, url, match[1]);
   }
   if ((match = pathname.match(/^\/m\/([A-Za-z0-9_-]{16,64})$/)) && (m === "GET" || m === "HEAD")) {
     return media(request, env, url, match[1]);
@@ -143,14 +151,15 @@ function publicConfig(env) {
   const l = limits(env);
   return {
     service: "mango-loom-share",
-    apiVersion: 1,
+    apiVersion: 2,
+    privateLinks: true,
     maxUploadBytes: l.maxUploadBytes,
     partSizeBytes: l.partSize,
     linkTtlDays: l.linkTtlMs / 86_400_000,
     maxVideosPerUploader: l.maxVideos,
     maxStorageBytesPerUploader: l.maxStoragePerUploader,
     registration: l.registration,
-    visibility: "Anyone with the link can watch. Links are not listed anywhere.",
+    visibility: "A link and password are required. Send them separately.",
     retention: `Videos are deleted when revoked or after ${+(l.linkTtlMs / 86_400_000).toFixed(4)} days, whichever comes first.`,
   };
 }
@@ -201,6 +210,14 @@ async function createVideo(request, env, url, uploader) {
     throw new HttpError(413, "too_large", `This video is ${mbText(size)}; the share limit is ${mbText(l.maxUploadBytes)}. Trim it or save it as an MP4 instead.`);
   }
   if (Math.ceil(size / l.partSize) > MAX_PARTS) throw new HttpError(413, "too_large", "This video has too many parts for one upload.");
+  const ttl = body.ttlSeconds;
+  if (typeof body.proof !== "string" || !/^[a-f0-9]{64}$/.test(body.proof)) {
+    throw new HttpError(400, "password_required", "Use the latest app to set a password before sharing.");
+  }
+  if (!Number.isSafeInteger(ttl) || ttl < 1 || ttl * 1000 > l.linkTtlMs) {
+    throw new HttpError(400, "invalid_expiry", "Choose a shorter lifetime for this link.");
+  }
+  const tag = await hmac(env, "proof:" + clientRef + ":" + body.proof);
   const title = cleanTitle(body.title);
   const duration = Number.isFinite(body.durationSeconds) && body.durationSeconds >= 0 ? Math.min(body.durationSeconds, 86_400) : null;
   const now = Date.now();
@@ -208,17 +225,20 @@ async function createVideo(request, env, url, uploader) {
   const existing = await env.DB.prepare("SELECT * FROM videos WHERE uploader_id = ? AND client_ref = ?").bind(uploader, clientRef).first();
   if (existing) {
     if (existing.status === "ready" && Number(existing.expires_at) > now) {
+      if (!existing.password_tag || !(await secretEquals(tag, String(existing.password_tag))) || ttl !== existing.ttl_seconds) {
+        throw new HttpError(409, "already_shared", "A link already exists with different settings. Revoke it in Shared Links first.");
+      }
       return Response.json(await videoJSON(env, url, existing), { headers: noStore() });
     }
     if (!RESTARTABLE.has(String(existing.status))) {
       throw new HttpError(409, "link_gone", "This share link was revoked or has expired. Create a new link to share again.");
     }
     // `restart: true` = the app re-encoded the file, so old parts must not be mixed in.
-    if (existing.status === "uploading" && body.restart !== true
+    if (existing.status === "uploading" && now - Number(existing.created_at) < l.abandonMs && body.restart !== true
         && Number(existing.size_bytes) === size && Number(existing.part_size) === l.partSize) {
       // Resume: same file, same link. Tell the app which parts we already have.
-      await env.DB.prepare("UPDATE videos SET updated_at = ?, title = ? WHERE id = ?").bind(now, title, existing.id).run();
-      return Response.json(await videoJSON(env, url, { ...existing, title }), { headers: noStore() });
+      await env.DB.prepare("UPDATE videos SET updated_at = ?, title = ?, password_tag = ?, ttl_seconds = ?, expires_at = ? WHERE id = ? AND status = 'uploading'").bind(now, title, tag, ttl, now + ttl * 1000, existing.id).run();
+      return Response.json(await videoJSON(env, url, { ...existing, title, password_tag: tag, ttl_seconds: ttl, expires_at: now + ttl * 1000 }), { headers: noStore() });
     }
     // Different size (re-exported file) or an abandoned/rejected attempt:
     // restart the upload but keep the same id and slug — still one link.
@@ -228,8 +248,8 @@ async function createVideo(request, env, url, uploader) {
     await env.DB.batch([
       env.DB.prepare("DELETE FROM parts WHERE video_id = ?").bind(existing.id),
       env.DB.prepare(`UPDATE videos SET status = 'uploading', upload_id = ?, size_bytes = ?, part_size = ?, title = ?,
-                      duration_seconds = ?, updated_at = ?, expires_at = ?, deleted_at = NULL WHERE id = ?`)
-        .bind(mpu.uploadId, size, l.partSize, title, duration, now, now + l.linkTtlMs, existing.id),
+                      duration_seconds = ?, updated_at = ?, expires_at = ?, password_tag = ?, ttl_seconds = ?, deleted_at = NULL WHERE id = ? AND status IN ('uploading','abandoned','rejected')`)
+        .bind(mpu.uploadId, size, l.partSize, title, duration, now, now + ttl * 1000, tag, ttl, existing.id),
     ]);
     const row = await env.DB.prepare("SELECT * FROM videos WHERE id = ?").bind(existing.id).first();
     return Response.json(await videoJSON(env, url, row), { headers: noStore() });
@@ -242,14 +262,15 @@ async function createVideo(request, env, url, uploader) {
   const mpu = await env.VIDEOS.createMultipartUpload(key, { httpMetadata: { contentType: "video/mp4" } });
   try {
     await env.DB.prepare(`INSERT INTO videos (id, slug, uploader_id, client_ref, title, size_bytes, part_size, duration_seconds,
-                          status, r2_key, upload_id, created_at, updated_at, expires_at)
-                          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'uploading', ?, ?, ?, ?, ?)`)
-      .bind(id, slug, uploader, clientRef, title, size, l.partSize, duration, key, mpu.uploadId, now, now, now + l.linkTtlMs).run();
+                          status, r2_key, upload_id, created_at, updated_at, expires_at, password_tag, ttl_seconds)
+                          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'uploading', ?, ?, ?, ?, ?, ?, ?)`)
+      .bind(id, slug, uploader, clientRef, title, size, l.partSize, duration, key, mpu.uploadId, now, now, now + ttl * 1000, tag, ttl).run();
   } catch (err) {
     // Two creates raced for the same clientRef: keep the winner's row.
     await mpu.abort().catch(() => {});
     const winner = await env.DB.prepare("SELECT * FROM videos WHERE uploader_id = ? AND client_ref = ?").bind(uploader, clientRef).first();
     if (!winner) throw err;
+    if (winner.password_tag !== tag || winner.ttl_seconds !== ttl) throw new HttpError(409, "conflict", "Sharing settings changed. Retry.");
     return Response.json(await videoJSON(env, url, winner), { headers: noStore() });
   }
   const row = await env.DB.prepare("SELECT * FROM videos WHERE id = ?").bind(id).first();
@@ -310,6 +331,7 @@ async function uploadPart(request, env, uploader, id, n) {
 async function complete(env, url, uploader, id) {
   const l = limits(env);
   const v = await ownVideo(env, uploader, id);
+  if (!v.password_tag || !v.ttl_seconds) throw new HttpError(409, "password_required", "Retry with a password.");
   if (v.status === "ready") return Response.json(await videoJSON(env, url, v), { headers: noStore() });
   if (v.status !== "uploading" || !v.upload_id) throw new HttpError(409, "not_uploading", "This video isn't being uploaded.");
   const size = Number(v.size_bytes), partSize = Number(v.part_size);
@@ -341,8 +363,8 @@ async function complete(env, url, uploader, id) {
   }
   await env.DB.batch([
     env.DB.prepare("DELETE FROM parts WHERE video_id = ?").bind(id),
-    env.DB.prepare("UPDATE videos SET status = 'ready', upload_id = NULL, ready_at = ?, updated_at = ?, expires_at = ? WHERE id = ?")
-      .bind(now, now, now + l.linkTtlMs, id),
+    env.DB.prepare("UPDATE videos SET status = 'ready', upload_id = NULL, ready_at = ?, updated_at = ?, expires_at = ? WHERE id = ? AND status = 'uploading' AND password_tag = ?")
+      .bind(now, now, now + Math.min(l.linkTtlMs, Number(v.ttl_seconds) * 1000), id, v.password_tag),
   ]);
   const row = await env.DB.prepare("SELECT * FROM videos WHERE id = ?").bind(id).first();
   return Response.json(await videoJSON(env, url, row), { headers: noStore() });
@@ -361,13 +383,16 @@ async function listVideos(env, url, uploader) {
 /** @param {Env} env @param {URL} url @param {string} uploader @param {string} id */
 async function revoke(env, url, uploader, id) {
   const v = await ownVideo(env, uploader, id);
-  if (v.status === "revoked") return Response.json(await videoJSON(env, url, v), { headers: noStore() });
+  if (v.status === "revoked" && v.deleted_at) return Response.json(await videoJSON(env, url, v), { headers: noStore() });
+  // Disable playback first. A storage outage must never keep a revoked link live.
+  await env.DB.prepare("UPDATE videos SET status = 'revoked', password_tag = NULL, title = '', updated_at = ? WHERE id = ?")
+    .bind(Date.now(), id).run();
   await abortUpload(env, v);
   await env.VIDEOS.delete(String(v.r2_key));
   const now = Date.now();
   await env.DB.batch([
     env.DB.prepare("DELETE FROM parts WHERE video_id = ?").bind(id),
-    env.DB.prepare("UPDATE videos SET status = 'revoked', title = '', upload_id = NULL, deleted_at = ?, updated_at = ? WHERE id = ?").bind(now, now, id),
+    env.DB.prepare("UPDATE videos SET status = 'revoked', title = '', password_tag = NULL, upload_id = NULL, deleted_at = ?, updated_at = ? WHERE id = ?").bind(now, now, id),
   ]);
   console.log(JSON.stringify({ msg: "revoked", video: id }));
   const row = await env.DB.prepare("SELECT * FROM videos WHERE id = ?").bind(id).first();
@@ -384,7 +409,7 @@ async function ownVideo(env, uploader, id) {
 
 /** @param {Env} env @param {Record<string, unknown>} v */
 async function abortUpload(env, v) {
-  if (v.status === "uploading" && v.upload_id) {
+  if ((v.status === "uploading" || v.status === "revoked") && v.upload_id) {
     try { await env.VIDEOS.resumeMultipartUpload(String(v.r2_key), String(v.upload_id)).abort(); } catch { /* already gone */ }
   }
 }
@@ -400,6 +425,8 @@ async function videoJSON(env, url, v) {
   const out = {
     id: v.id,
     clientRef: v.client_ref,
+    passwordProtected: Boolean(v.password_tag),
+    ttlSeconds: v.ttl_seconds,
     url: `${url.origin}/v/${v.slug}`,
     title: v.title,
     status,
@@ -423,15 +450,15 @@ async function videoJSON(env, url, v) {
 
 /** @param {Env} env @param {string} slug */
 async function videoBySlug(env, slug) {
-  const v = await env.DB.prepare("SELECT id, slug, title, status, r2_key, size_bytes, duration_seconds, expires_at FROM videos WHERE slug = ?")
+  const v = await env.DB.prepare("SELECT id, slug, client_ref, password_tag, title, status, r2_key, size_bytes, duration_seconds, expires_at FROM videos WHERE slug = ?")
     .bind(slug).first();
   if (!v || !["ready", "revoked", "expired"].includes(String(v.status))) return { state: "missing" };
-  if (v.status !== "ready" || Number(v.expires_at) <= Date.now()) return { state: "gone" };
+  if (!v.password_tag || v.status !== "ready" || Number(v.expires_at) <= Date.now()) return { state: "gone" };
   return { state: "ready", v };
 }
 
 /** @param {Env} env @param {URL} url @param {string} slug */
-async function playerPage(env, url, slug) {
+async function playerPage(request, env, url, slug) {
   const found = await videoBySlug(env, slug);
   if (found.state !== "ready" || !found.v) {
     const gone = found.state === "gone";
@@ -440,22 +467,33 @@ async function playerPage(env, url, slug) {
        <p>${gone ? "The person who shared it revoked the link, or it expired." : "Check that you copied the whole link."}</p></main>`, "");
   }
   const v = found.v;
+  if (!(await authorized(request, url, v, msg => hmac(env, msg), secretEquals))) {
+    return lockedPage(htmlPage, randomSlug(), v.client_ref);
+  }
   const l = limits(env);
   const src = await signedMediaURL(env, url, slug, l.playbackTtlS);
   const expires = new Date(Number(v.expires_at));
-  const expText = expires.toLocaleDateString("en-US", { year: "numeric", month: "long", day: "numeric", timeZone: "UTC" });
+  const expText = expires.toLocaleString("en-US", { hour: "numeric", minute: "2-digit", year: "numeric", month: "long", day: "numeric", timeZone: "UTC" });
   const title = String(v.title || "Untitled recording");
   const nonce = randomSlug();
   const body = `<main>
   <video id="v" controls playsinline preload="metadata" src="${esc(src)}"></video>
   <h1>${esc(title)}</h1>
-  <p class="meta">Anyone with this link can watch · Expires ${esc(expText)} (UTC)</p>
+  <p class="meta">Password protected · Expires ${esc(expText)} (UTC)</p>
   <p class="meta small">Shared with Mango Loom, a free and open-source screen recorder.</p>
   <p id="err" class="err" hidden></p>
 </main>
 <script nonce="${nonce}">
 (() => {
   const v = document.getElementById("v"), err = document.getElementById("err");
+  const expiresAt = ${Number(v.expires_at)};
+  function checkExpiry() {
+    const remaining = expiresAt - Date.now();
+    if (remaining > 0) { setTimeout(checkExpiry, Math.min(remaining, 60000)); return; }
+    v.pause(); v.removeAttribute("src"); v.load(); v.hidden = true;
+    err.textContent = "This link has expired."; err.hidden = false;
+  }
+  checkExpiry();
   let refreshing = false;
   // Media URLs are short-lived. If one has expired (paused tab, long video),
   // fetch a fresh one and continue from the same spot.
@@ -466,6 +504,7 @@ async function playerPage(env, url, slug) {
     try {
       const r = await fetch("/api/play/${slug}", { cache: "no-store" });
       if (!r.ok) {
+        if (r.status === 403) { location.reload(); return; }
         err.textContent = r.status === 410 ? "This video is no longer available." : "The video couldn't be loaded.";
         err.hidden = false; v.hidden = true; return;
       }
@@ -481,10 +520,13 @@ async function playerPage(env, url, slug) {
 }
 
 /** @param {Env} env @param {URL} url @param {string} slug */
-async function playbackInfo(env, url, slug) {
+async function playbackInfo(request, env, url, slug) {
   const found = await videoBySlug(env, slug);
   if (found.state === "missing") throw new HttpError(404, "not_found", "Video not found.");
   if (found.state === "gone") throw new HttpError(410, "gone", "This video is no longer available.");
+  if (!found.v || !(await authorized(request, url, found.v, msg => hmac(env, msg), secretEquals))) {
+    throw new HttpError(403, "locked", "Enter the recording password.");
+  }
   const l = limits(env);
   return Response.json({ src: await signedMediaURL(env, url, slug, l.playbackTtlS) }, { headers: noStore() });
 }
@@ -503,6 +545,7 @@ async function media(request, env, url, slug) {
   const found = await videoBySlug(env, slug);
   if (found.state === "missing") return mediaError(404, "Not found.");
   if (found.state === "gone" || !found.v) return mediaError(410, "This video is no longer available.");
+  if (!(await authorized(request, url, found.v, msg => hmac(env, msg), secretEquals))) return mediaError(403, "Recording locked.");
   const key = String(found.v.r2_key);
 
   const baseHeaders = {
@@ -581,10 +624,16 @@ export async function sweep(env, now) {
   const l = limits(env);
   let expired = 0, abandoned = 0, purged = 0;
 
+  const pending = await env.DB.prepare("SELECT * FROM videos WHERE status = 'revoked' AND deleted_at IS NULL LIMIT 25").all();
+  for (const v of pending.results) {
+    if (v.upload_id) await abortUpload(env, v);
+    await env.VIDEOS.delete(String(v.r2_key));
+    await env.DB.prepare("UPDATE videos SET deleted_at = ?, upload_id = NULL WHERE id = ?").bind(now, v.id).run();
+  }
   const due = await env.DB.prepare("SELECT id, r2_key FROM videos WHERE status = 'ready' AND expires_at <= ? LIMIT 200").bind(now).all();
   for (const v of due.results) {
     await env.VIDEOS.delete(String(v.r2_key));
-    await env.DB.prepare("UPDATE videos SET status = 'expired', title = '', deleted_at = ?, updated_at = ? WHERE id = ?").bind(now, now, v.id).run();
+    await env.DB.prepare("UPDATE videos SET status = 'expired', title = '', password_tag = NULL, deleted_at = ?, updated_at = ? WHERE id = ?").bind(now, now, v.id).run();
     expired++;
   }
 
@@ -594,7 +643,7 @@ export async function sweep(env, now) {
     await env.VIDEOS.delete(String(v.r2_key));
     await env.DB.batch([
       env.DB.prepare("DELETE FROM parts WHERE video_id = ?").bind(v.id),
-      env.DB.prepare("UPDATE videos SET status = 'abandoned', title = '', upload_id = NULL, deleted_at = ?, updated_at = ? WHERE id = ?").bind(now, now, v.id),
+      env.DB.prepare("UPDATE videos SET status = 'abandoned', title = '', password_tag = NULL, upload_id = NULL, deleted_at = ?, updated_at = ? WHERE id = ?").bind(now, now, v.id),
     ]);
     abandoned++;
   }
@@ -684,7 +733,7 @@ function text(/** @type {string} */ body) {
 
 function landing() {
   return htmlPage(200, "Mango Loom share server",
-    `<main class="msg"><h1>Mango Loom share server</h1><p>Videos here are only reachable through the links their owners share. Nothing is listed.</p></main>`, "");
+    `<main class="msg"><h1>Mango Loom share server</h1><p>You need a link and a password to watch a private recording.</p></main>`, "");
 }
 
 function esc(/** @type {string} */ s) {
@@ -710,6 +759,13 @@ video { width:100%; max-height: 78vh; background:#000; border-radius:10px; displ
 h1 { font-size: 1.35rem; margin: 18px 0 4px; overflow-wrap:anywhere; }
 .meta { color: var(--muted); margin: 2px 0; }
 .small { font-size: .85rem; }
+.lock { text-align:left; max-width:400px; margin:auto; padding:30px; border:1px solid #8884; border-radius:20px; background:color-mix(in srgb,var(--fg) 3%,var(--bg)); }
+.brand { color:#be5406; font-weight:700; }
+@media (prefers-color-scheme:dark) { .brand { color:#ffab62; } }
+.lock p,.lock label { font-size:0.92rem; }
+.lock label { font-weight:600; }
+.lock input,.lock button { display:block; width:100%; padding:12px; font:inherit; border-radius:10px; margin-top:8px; border:1px solid #8888; }
+.lock button { cursor:pointer; margin-top:16px; background:#ff9b42; color:#23160a; border:0; font-weight:650; }
 .err { color:#c0392b; font-weight:600; }
 .msg { max-width: 560px; padding-top: 18vh; text-align:center; }
 </style></head><body>

@@ -1,8 +1,7 @@
 # Mango Loom share server
 
 Optional, self-hosted backend for Mango Loom share links. It runs on Cloudflare
-Workers and stores video files in a **private R2 bucket** and link records in
-**D1**. Behavior and data retention are described in
+Workers with either private R2 and D1 or a personal KV namespace and SQLite-backed Durable Object. Behavior and data retention are described in
 [docs/SHARING.md](../docs/SHARING.md).
 
 The runtime has no npm dependencies. `wrangler` is a dev dependency that runs the
@@ -31,12 +30,18 @@ npm run test:all
 
 What they cover: invite codes and tokens; validation and limits (size, parts,
 quotas, total storage); idempotent create/retry (one link per recording); resume
-after a dropped part; MP4-only uploads; anonymous playback with byte ranges;
+after a dropped part; MP4-only uploads; password-protected playback with byte ranges;
 signed media URL expiry; revocation (immediate, also for already-issued media
 URLs); expiry and cleanup by the cron job; other installs cannot see or revoke
 your links.
 
 ## API (used by the app)
+
+Version 2 requires `proof` and `ttlSeconds` with every create or retry.
+The proof is the lowercase hex encoding of 32 bytes derived with PBKDF2-HMAC-SHA256
+(600,000 iterations) from the NFC-normalized UTF-8 password and UTF-8 salt
+`MangoLoom/v2/<clientRef>`. Treat it as a credential. Apply both SQL migrations
+before upgrading an existing server. Unprotected links stop playing after upgrade.
 
 | | |
 |---|---|
@@ -47,10 +52,36 @@ your links.
 | `POST /api/videos/:id/complete` | Finish. The server checks it is an MP4 |
 | `GET /api/videos`, `GET /api/videos/:id` | Your links |
 | `DELETE /api/videos/:id` | Revoke: deletes the file now |
-| `GET /v/:slug` | Player page (no account) |
-| `GET /m/:slug?e=&s=` | Signed, short-lived media URL (range requests) |
+| `GET /v/:slug` | Password prompt or authorized player |
+| `POST /v/:slug` | Check a derived proof and set an HttpOnly session cookie |
+| `GET /api/play/:slug` | Refresh a signed URL with a valid session |
+| `GET /m/:slug?e=&s=` | Signed media URL plus a valid session (range requests) |
 
-## Deploying your own (not done by this repo)
+## Personal deployment
+
+The personal profile stores immutable video chunks in private Workers KV.
+An isolated SQLite-backed Durable Object controls access and stores the
+manifest for one library. KV propagation can briefly delay initial playback.
+The access check always runs before reading any bytes. Scheduled cleanup runs hourly,
+with a 32-day expiration on individual chunks as a backstop for interrupted writes.
+Use a dedicated namespace and keep it off public routes.
+
+Run `npm run test:private` for local tests and `MANGO_PRIVATE=1 npm run test:swift`
+for the app integration. The default tests exercise R2 and D1.
+
+Copy `wrangler.private.jsonc` to the ignored `wrangler.personal.local.json`
+and replace the placeholder with the ID of your private namespace. Use
+`npx wrangler deploy -c wrangler.personal.local.json --secrets-file /path/to/secrets.json`
+with a private JSON file outside the repository. Generate independent random
+hex values for `PLAYBACK_SECRET` (32 bytes) and `LIBRARY_ID` (16 bytes).
+Keep the same library ID across deployments. For closed registration, generate
+a random 32-byte token encoded as lowercase hex. Set `OWNER_TOKEN_HASH` to
+the lowercase SHA-256 hex digest of that token string. Store the token on the
+authorized Mac in its restricted ShareStore credentials file under the exact
+HTTPS server origin. Enter the server URL in Settings → Sharing. Never commit
+the token, secrets file or personal configuration.
+
+## R2 and D1 deployment
 
 Do these steps yourself, with your own Cloudflare account. R2 may require a
 payment method on file even when you stay inside the free allowance.

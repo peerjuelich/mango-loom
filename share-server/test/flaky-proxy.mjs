@@ -14,7 +14,7 @@ export function startFlakyProxy(target, { dropPart = 2 } = {}) {
       req.on("data", (c) => { seen += c.length; if (seen >= half) req.socket.destroy(); });
       return;
     }
-    const up = request({ host: t.hostname, port: t.port, path: req.url, method: req.method, headers: { ...req.headers, host: t.host } }, (r) => {
+    const up = request({ host: t.hostname, port: t.port, path: req.url, method: req.method, headers: req.headers }, (r) => {
       res.writeHead(r.statusCode, r.headers);
       r.pipe(res);
     });

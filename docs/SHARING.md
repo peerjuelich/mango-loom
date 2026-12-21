@@ -1,10 +1,17 @@
-# Share links
+# Private recording links
 
-Sharing is optional. Recording, preview, Save as MP4 and transcription never need
-a server. A share link exists only after you click **Create Share Link** on one
-recording.
+In **Library**, select a recording and choose **Create Private Link**.
+Enter a unique password of at least 12 characters, confirm it, then choose
+one hour, one day (default), three days, seven days or 30 days.
+Click **Upload & Copy Link**. Only the URL goes on the clipboard.
+Send the password separately. If you lose it, revoke the link and create a new one.
 
-## What happens when you click "Create Share Link"
+Anyone who receives **both** the link and password can watch. This includes
+people a recipient forwards both to. Viewers can save what they see.
+Expiring or revoking a link blocks new requests. It cannot erase downloaded
+files or buffered video. GitHub hosts code and app releases only.
+
+## Uploading
 
 1. The app writes a **web copy** of that recording: H.264 + AAC MP4, up to 1080p
    and 30 fps, with the moov atom at the front for streaming. If the copy is
@@ -18,29 +25,34 @@ recording.
 3. When the upload is complete, the server checks that it really is an MP4. The
    app then copies the link and shows how long it will work.
 
-The link looks like `https://<server>/v/<random id>`. **Anyone with the link can
-watch.** There is no list or search page, pages are marked `noindex`, and the id
-is 128 random bits. Do not post a link anywhere you would not post the video.
+The lifetime starts after the upload completes. Retry prompts again because
+the app does not save the viewer password. Old servers without private-link
+support are refused before the app uploads any media. A server upgraded
+to v2 blocks playback of old, unprotected links. Revoke and reshare them.
 
 ## Watching
 
-The page plays the video in the browser's own player, with seeking (HTTP range
-requests). Viewers do not need an account or cookies. The page fetches the video
-through a **short-lived signed URL**, valid for 10 minutes by default
-(`PLAYBACK_URL_TTL_SECONDS`), and gets a fresh one when it expires. The video
-storage bucket itself is private.
+Opening a link reveals a password form. The recording title and video remain
+hidden until the browser unlocks the link. The Mac and browser derive a
+per-upload key using PBKDF2-HMAC-SHA256 with 600,000 iterations. The server
+receives the derived proof over HTTPS and stores a keyed verifier. Protect
+the proof like a password. A browser session is scoped to a single video
+and lasts at most four hours or until the link expires, whichever comes first.
+The server allows ten unlock attempts per recording per minute.
+
+Every media request requires an authorized session and a signed URL. The
+player refreshes the URL during long sessions. Storage has no public route.
+The host can access the content. The file has no end-to-end encryption.
 
 ## Revoking
 
 Use **Revoke…** on the recording in Library or in **Shared Links**. The server:
 
 - marks the link revoked: the page returns **410 Gone**
-- deletes the uploaded file from storage
+- requests deletion of the uploaded copy
 - clears the stored title
 
-Every media request is checked against the database, so a signed media URL that
-was issued earlier stops working **immediately**. Viewers do not keep access
-until it expires. The automated tests check this, including in a real browser.
+Every new media request checks the database, including requests using a previously issued signed URL. The automated tests check this, including in a real browser.
 Your local recording is not touched.
 
 ## What is stored, and when it is deleted
@@ -50,20 +62,19 @@ Your local recording is not touched.
 | Your recording (`.mov`) | Your Mac | Only when you delete it |
 | Web copy being uploaded | `~/Library/Caches/Mango Loom/Share uploads` | Right after a successful upload |
 | Upload state, link and server token | `~/Library/Application Support/Mango Loom/Sharing` (`0600`) | When you delete it |
-| Uploaded video file | Share server storage (R2) | On revoke, at expiry (`LINK_TTL_DAYS`, default 30), or within `ABANDONED_UPLOAD_HOURS` (default 24) if the upload was never finished |
-| Link record (id, size, dates, status) | Share server database (D1) | Kept as a "revoked/expired" tombstone, so the link shows "no longer available", then removed after `TOMBSTONE_RETENTION_DAYS` (default 30) |
+| Uploaded video file | Private R2 bucket or KV namespace | On revoke, at expiry (`LINK_TTL_DAYS`, default 30), or within `ABANDONED_UPLOAD_HOURS` (default 24) if the upload was never finished |
+| Link record (id, size, dates, status) | Private D1 or SQLite database | Kept as a "revoked/expired" tombstone, so the link shows "no longer available", then removed after `TOMBSTONE_RETENTION_DAYS` (default 30) |
 | Title | Server database | Cleared on revoke or expiry |
 | Install token | Server database (SHA-256 hash only) | Not deleted automatically |
 | Request logs | The host's logging (Workers Logs) | Per the host's retention; slugs are redacted in logs |
 
 Cleanup of expired and abandoned uploads runs every hour (cron `17 * * * *`).
-Deletion from R2 is immediate. The hosting provider may keep its own backups or
-logs; check their policy.
+Expiry blocks access at the selected time. Cleanup can take longer. The host
+may retain backups or logs according to its policy.
 
 ## Limits (enforced by the server)
 
-All limits are server settings (`share-server/wrangler.jsonc` → `vars`). The app
-reads them from `/api/config` and shows them, but the server enforces them.
+The server enforces limits. The personal KV profile caps uploads at 250 MB and total storage at 500 MB. The table shows the R2 profile in `share-server/wrangler.jsonc`. The app reads limits from `/api/config`.
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -74,7 +85,7 @@ reads them from `/api/config` and shows them, but the server enforces them.
 | `TOTAL_STORAGE_LIMIT_MB` | 9000 | Whole server; new uploads are refused above this |
 | `REGISTRATION_MODE` | `code` | `code` = needs the invite code, `open` = anyone, `closed` = no new installs |
 
-### Recommended free cap
+### R2 deployment example
 
 The recommendation is **250 MB per video, 30-day links, 25 links / 1 GB per
 install, 9 GB total, invite code required**. Measured with the app's web export
@@ -97,7 +108,7 @@ your own Cloudflare account; it is not deployed by this repository.
 
 ## Threat model, briefly
 
-- Links are capability URLs: whoever has one can watch until it is revoked or expires.
+- A forwarded URL alone does not authorize playback. Keep the password separate.
 - Each install gets a random token. The server stores only its hash. An install
   can list and revoke only its own links.
 - Uploads are checked for the declared size, exact part sizes, and an MP4

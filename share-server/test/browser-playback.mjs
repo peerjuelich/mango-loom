@@ -3,6 +3,7 @@
 // the link is revoked and the same page must stop working.
 //   node test/browser-playback.mjs [--screenshot out.png]      (from share-server/)
 // Skips (exit 0) when Chrome or ffmpeg isn't installed.
+import { pbkdf2Sync } from "node:crypto";
 import { spawn, execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -33,8 +34,10 @@ try {
   // Upload like the app does.
   const reg = await (await fetch(`${srv.origin}/api/register`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })).json();
   const auth = { Authorization: `Bearer ${reg.token}` };
+  const clientRef = crypto.randomUUID();
+  const proof = pbkdf2Sync("Test recording 🔐", "MangoLoom/v2/" + clientRef, 600000, 32, "sha256").toString("hex");
   const video = await (await fetch(`${srv.origin}/api/videos`, { method: "POST", headers: { ...auth, "Content-Type": "application/json" },
-    body: JSON.stringify({ clientRef: crypto.randomUUID(), title: "Browser test", sizeBytes: bytes.length, contentType: "video/mp4", durationSeconds: 10 }) })).json();
+    body: JSON.stringify({ clientRef, proof, ttlSeconds: 3600, title: "Browser test", sizeBytes: bytes.length, contentType: "video/mp4", durationSeconds: 10 }) })).json();
   for (let n = 1; n <= video.partCount; n++) {
     const r = await fetch(`${srv.origin}/api/videos/${video.id}/parts/${n}`, { method: "PUT", headers: auth,
       body: bytes.subarray((n - 1) * video.partSizeBytes, n * video.partSizeBytes) });
@@ -74,9 +77,13 @@ try {
     return r.result.value;
   };
 
+  assert.equal(await evaluate('!!document.querySelector("video")'), false);
+  const unlocked = cdp.once("Page.loadEventFired", sessionId);
+  await evaluate('document.querySelector("input").value="Test recording 🔐";document.querySelector("button").click()');
+  await Promise.race([unlocked, new Promise((_,reject) => setTimeout(() => reject(new Error("Unlock failed")), 12000))]);
   const doc = await evaluate(`({ cookies: document.cookie, label: document.body.innerText, title: document.title })`);
-  assert.equal(doc.cookies, "", "no cookies");
-  assert.match(doc.label, /Anyone with this link can watch/);
+  assert.equal(doc.cookies, "", "session is HttpOnly");
+  assert.match(doc.label, /Password protected/);
 
   const meta = await evaluate(`new Promise((resolve, reject) => {
     const v = document.querySelector("video");

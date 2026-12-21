@@ -1,0 +1,27 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "mango-loom-private",
+  "main": "src/personal.js",
+  "compatibility_date": "2026-11-29",
+  "compatibility_flags": ["nodejs_compat"],
+  "rules": [{ "type": "Text", "globs": ["**/*.sql"], "fallthrough": true }],
+  "workers_dev": true,
+  "preview_urls": false,
+  "observability": { "enabled": false },
+  "durable_objects": { "bindings": [{ "name": "LIBRARIES", "class_name": "PrivateLibrary" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["PrivateLibrary"] }],
+  "kv_namespaces": [{ "binding": "CHUNKS", "id": "00000000000000000000000000000000" }],
+  "triggers": { "crons": ["17 * * * *"] },
+  "vars": {
+    "MAX_UPLOAD_MB": "250",
+    "PART_SIZE_MB": "8",
+    "LINK_TTL_DAYS": "30",
+    "MAX_VIDEOS_PER_UPLOADER": "25",
+    "MAX_STORAGE_MB_PER_UPLOADER": "500",
+    "TOTAL_STORAGE_LIMIT_MB": "500",
+    "PLAYBACK_URL_TTL_SECONDS": "600",
+    "ABANDONED_UPLOAD_HOURS": "24",
+    "TOMBSTONE_RETENTION_DAYS": "7",
+    "REGISTRATION_MODE": "closed"
+  }
+}

@@ -11,6 +11,7 @@ struct ShareServerConfig: Codable, Sendable, Equatable {
     let registration: String          // "open" | "code" | "closed"
     let visibility: String
     let retention: String
+    let privateLinks: Bool?
 }
 
 struct RemoteVideo: Codable, Sendable, Identifiable, Equatable {
@@ -28,11 +29,13 @@ struct RemoteVideo: Codable, Sendable, Identifiable, Equatable {
     let expiresAt: String
     let deletedAt: String?
     let receivedParts: [Int]?
+    let passwordProtected: Bool?
+    let ttlSeconds: Int?
 
     var expiresDate: Date? { ISO8601DateFormatter.withFraction.date(from: expiresAt) }
     var createdDate: Date? { ISO8601DateFormatter.withFraction.date(from: createdAt) }
     var watchURL: URL? {
-        guard status == "ready", let expiresDate, expiresDate > Date() else { return nil }
+        guard passwordProtected == true, status == "ready", let expiresDate, expiresDate > Date() else { return nil }
         return ShareServerAddress.watchURL(url)
     }
     var isLive: Bool { status == "ready" || status == "uploading" }
@@ -48,6 +51,7 @@ extension ISO8601DateFormatter {
 
 enum ShareError: LocalizedError, Equatable {
     case notConfigured
+    case invalidAccess, outdatedServer
     case insecureServer
     case server(status: Int, code: String, message: String)
     case network(String)
@@ -55,6 +59,8 @@ enum ShareError: LocalizedError, Equatable {
 
     var errorDescription: String? {
         switch self {
+        case .invalidAccess: return "Choose a password of at least 12 characters and a valid expiry."
+        case .outdatedServer: return "This server doesn't support private links. Update the server before sharing."
         case .notConfigured:
             return "Sharing isn't set up. Add a share server in Settings ▸ Sharing — your recordings stay on this Mac until you do."
         case .insecureServer:
@@ -89,7 +95,7 @@ protocol ShareAPI: Sendable {
     func config() async throws -> ShareServerConfig
     func register(code: String?) async throws -> String
     func createVideo(token: String, clientRef: String, title: String, sizeBytes: Int64,
-                     durationSeconds: Double?, restart: Bool) async throws -> RemoteVideo
+                     durationSeconds: Double?, restart: Bool, proof: String, ttlSeconds: Int) async throws -> RemoteVideo
     func uploadPart(token: String, videoID: String, partNumber: Int, data: Data,
                     progress: @escaping @Sendable (Int64) -> Void) async throws
     func complete(token: String, videoID: String) async throws -> RemoteVideo
@@ -116,11 +122,12 @@ struct HTTPShareAPI: ShareAPI {
     }
 
     func createVideo(token: String, clientRef: String, title: String, sizeBytes: Int64,
-                     durationSeconds: Double?, restart: Bool) async throws -> RemoteVideo {
+                     durationSeconds: Double?, restart: Bool, proof: String, ttlSeconds: Int) async throws -> RemoteVideo {
         var body: [String: Any] = ["clientRef": clientRef, "title": title, "sizeBytes": sizeBytes,
-                                   "contentType": "video/mp4", "restart": restart]
+                                   "contentType": "video/mp4", "restart": restart,
+                                   "proof": proof, "ttlSeconds": ttlSeconds]
         if let durationSeconds { body["durationSeconds"] = durationSeconds }
-        return try await json(request("POST", "/api/videos", token: token, json: body))
+        return try checkedVideo(await json(request("POST", "/api/videos", token: token, json: body)))
     }
 
     func uploadPart(token: String, videoID: String, partNumber: Int, data: Data,
@@ -139,13 +146,28 @@ struct HTTPShareAPI: ShareAPI {
     }
 
     func complete(token: String, videoID: String) async throws -> RemoteVideo {
-        try await json(request("POST", "/api/videos/\(videoID)/complete", token: token, json: [:]))
+        try checkedVideo(await json(request("POST", "/api/videos/\(videoID)/complete", token: token, json: [:])))
     }
 
     func list(token: String) async throws -> [RemoteVideo] {
         struct R: Decodable { let videos: [RemoteVideo] }
         let r: R = try await json(request("GET", "/api/videos", token: token))
-        return r.videos
+        return try r.videos.map(checkedVideo)
+    }
+
+    private func checkedVideo(_ video: RemoteVideo) throws -> RemoteVideo {
+        guard let url = ShareServerAddress.watchURL(video.url),
+              ShareServerAddress.origin(of: url) == ShareServerAddress.origin(of: base),
+              url.query == nil, url.fragment == nil,
+              url.path.range(of: #"^/v/[A-Za-z0-9_-]{16,64}$"#, options: .regularExpression) != nil
+        else { throw ShareError.invalidResponse }
+        if video.status == "ready", video.passwordProtected == true {
+            guard let ready = video.readyAt.flatMap({ ISO8601DateFormatter.withFraction.date(from: $0) }),
+                  let expires = video.expiresDate, let ttl = video.ttlSeconds, ttl > 0, expires > ready,
+                  expires.timeIntervalSince(ready) <= Double(ttl) + 0.01
+            else { throw ShareError.invalidResponse }
+        }
+        return video
     }
 
     func revoke(token: String, videoID: String) async throws -> RemoteVideo {
@@ -170,7 +192,7 @@ struct HTTPShareAPI: ShareAPI {
     private func json<T: Decodable>(_ req: URLRequest) async throws -> T {
         let (data, resp): (Data, URLResponse)
         do {
-            (data, resp) = try await session.data(for: req)
+            (data, resp) = try await session.data(for: req, delegate: NoRedirect())
         } catch {
             throw Self.networkError(error)
         }
@@ -203,7 +225,14 @@ struct HTTPShareAPI: ShareAPI {
     }
 }
 
-private final class UploadProgressDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+private class NoRedirect: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
+private final class UploadProgressDelegate: NoRedirect, @unchecked Sendable {
     let onProgress: @Sendable (Int64) -> Void
     init(_ p: @escaping @Sendable (Int64) -> Void) { onProgress = p }
     func urlSession(_ session: URLSession, task: URLSessionTask, didSendBodyData bytesSent: Int64,

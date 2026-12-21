@@ -35,6 +35,7 @@ struct RecordingDetailView: View {
     @ObservedObject var share: ShareCoordinator
     var openSharingSettings: () -> Void = {}
     @State private var confirmRevoke = false
+    @State private var showingAccess = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -103,7 +104,7 @@ struct RecordingDetailView: View {
                 switch share.phase(for: recording.url) {
                 case .idle:
                     consent
-                    Button("Create Share Link") { share.share(recording.url) }
+                    Button("Create Private Link…") { showingAccess = true }
                         .buttonStyle(.borderedProminent).tint(.orange)
                 case .preparing(let p):
                     ProgressView(value: p) { Text("Preparing web copy… \(Int(p * 100))%").font(.caption) }
@@ -121,9 +122,12 @@ struct RecordingDetailView: View {
                     }
                 case .failed(let msg):
                     Text(msg).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
-                    Button("Retry") { share.share(recording.url) }
+                    Button("Retry…") { showingAccess = true }
                 }
             }
+        }
+        .sheet(isPresented: $showingAccess) {
+            PrivateShareSheet(share: share, recording: recording.url)
         }
         .confirmationDialog("Revoke this link?", isPresented: $confirmRevoke) {
             Button("Revoke Link", role: .destructive) { Task { await share.revokeLink(for: recording.url) } }
@@ -133,13 +137,13 @@ struct RecordingDetailView: View {
     }
 
     private var consent: some View {
-        Text("Uploads a copy to \(share.serverHost). Anyone with the link can watch until it expires or you revoke it. Your original stays on this Mac.")
+        Text("Uploads a copy to \(share.serverHost). Choose a password and expiry before uploading. Your original stays on this Mac.")
             .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
     }
 
     private var readyNote: String {
         let exp = share.record(for: recording.url)?.expiresDate.map { " until \(ShareCoordinator.dateText($0))" } ?? ""
-        return "Link copied. Anyone with the link can watch\(exp)."
+        return "Password required. Available\(exp)."
     }
 
     private func box<C: View>(@ViewBuilder _ content: () -> C) -> some View {
@@ -147,6 +151,56 @@ struct RecordingDetailView: View {
             .frame(maxWidth: .infinity, alignment: .topLeading)
             .padding(12)
             .background(RoundedRectangle(cornerRadius: 10).fill(Color(nsColor: .controlBackgroundColor)))
+    }
+}
+
+struct PrivateShareSheet: View {
+    @ObservedObject var share: ShareCoordinator
+    let recording: URL
+    @Environment(\.dismiss) private var dismiss
+    @State private var password = ""
+    @State private var confirmation = ""
+    @State private var seconds = 86400
+    @State private var visible = false
+
+    var body: some View {
+        let access = ShareAccess(password: password, ttlSeconds: seconds)
+        VStack(alignment: .leading, spacing: 14) {
+            Label("Create private link", systemImage: "lock.fill").font(.title2.bold())
+            Text(recording.lastPathComponent).lineLimit(1).truncationMode(.middle)
+            Text("Anyone with both the link and password can watch. Send the password separately and keep a copy. Mango Loom won’t save it.")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            HStack {
+                if visible { TextField("Password", text: $password) }
+                else { SecureField("Password", text: $password) }
+                Button { visible.toggle() } label: {
+                    Image(systemName: visible ? "eye.slash" : "eye")
+                }.help(visible ? "Hide password" : "Show password")
+            }
+            SecureField("Confirm password", text: $confirmation)
+            Text(!confirmation.isEmpty && confirmation != password ? "Passwords don’t match." : "Use at least 12 characters.")
+                .font(.caption).foregroundStyle(.secondary)
+            Picker("Expires after", selection: $seconds) {
+                Text("1 hour").tag(3600)
+                Text("1 day").tag(86400)
+                Text("3 days").tag(259200)
+                Text("7 days").tag(604800)
+                Text("30 days").tag(2592000)
+            }.pickerStyle(.menu)
+            Divider()
+            Text("Uploads a web copy to \(share.serverHost). The timer starts when the upload finishes.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("Upload & Copy Link") {
+                    share.share(recording, access: access)
+                    dismiss()
+                }.keyboardShortcut(.defaultAction).disabled(!access.valid || password != confirmation)
+            }
+        }
+        .textFieldStyle(.roundedBorder).padding(24).frame(width: 440)
+        .onAppear { seconds = share.record(for: recording)?.ttlSeconds ?? 86400 }
     }
 }
 
@@ -162,7 +216,7 @@ struct SharedLinksPane: View {
             HStack {
                 SectionHeader(title: "Shared Links",
                               subtitle: share.isConfigured
-                                ? "Links you created on \(share.serverHost). Anyone with a link can watch until it expires or you revoke it."
+                                ? "Links you created on \(share.serverHost). Send passwords separately. Revoke a link at any time."
                                 : "Sharing is optional and off. Recordings stay on this Mac.")
                 if share.isConfigured {
                     Button { Task { await share.refreshLinks() } } label: { Image(systemName: "arrow.clockwise") }
@@ -185,7 +239,7 @@ struct SharedLinksPane: View {
                     VStack(spacing: 8) {
                         Image(systemName: "link").font(.system(size: 40)).foregroundStyle(.secondary)
                         Text("No links yet").font(.headline)
-                        Text("Select a recording in Library and click Create Share Link.")
+                        Text("Select a recording in Library and click Create Private Link.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -240,11 +294,12 @@ struct SharedLinksPane: View {
         let size = ByteCountFormatter.string(fromByteCount: v.sizeBytes, countStyle: .file)
         switch v.status {
         case "ready":
+            guard v.passwordProtected == true else { return "Legacy link. Revoke it and create a private link." }
             guard v.watchURL != nil else { return "Link expired or unavailable" }
-            return "Anyone with the link can watch · \(size) · expires \(v.expiresDate.map(ShareCoordinator.dateText) ?? "?")"
+            return "Password protected · \(size) · expires \(v.expiresDate.map(ShareCoordinator.dateText) ?? "?")"
         case "uploading": return "Upload not finished · \(size) — Retry from the recording in Library"
         case "revoked": return "Revoked · file deleted"
-        case "expired": return "Expired · file deleted"
+        case "expired": return "Expired · viewing disabled"
         default: return v.status
         }
     }
@@ -258,7 +313,7 @@ struct SharingSettingsSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Sharing is optional. Recording and Save as MP4 never need a server or an account. When you click Create Share Link, Mango Loom uploads a web copy (H.264, up to 1080p) of that one recording to the server below; anyone with the link can watch it until it expires or you revoke it.")
+            Text("Each link requires a password and expires when you choose. Only the web copy of a recording you explicitly share is uploaded.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             TextField("Share server (e.g. https://share.example.com)", text: $share.serverAddress)
                 .textFieldStyle(.roundedBorder)

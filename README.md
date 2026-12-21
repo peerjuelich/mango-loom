@@ -10,8 +10,8 @@ microphone and an optional camera bubble, preview the recording, and save it as
 an MP4. No account, no server and no time limit. Recordings stay on your Mac.
 
 Sharing is optional. If you set up a share server (you can run your own, see
-[`share-server/`](share-server/)), one click uploads a copy of a recording and
-copies a link that anyone can watch in a browser.
+[`share-server/`](share-server/)), choose a password and expiry for each recording.
+The app copies the watch link. Send the password separately.
 
 > Mango Loom is an independent project. It is not affiliated with or endorsed by
 > Loom, Inc. or Atlassian.
@@ -56,9 +56,10 @@ MP4 and shared copies combine both tracks for playback.
   Pause, retake a clip or continue recording before saving one file.
 - **Save as MP4** creates a local H.264/AAC copy and preserves the original.
 - **Transcribe** uses on-device Apple speech recognition with SRT and text export.
-- **Create Share Link** uploads a web copy (H.264, up to 1080p, 30 fps) to
-  your configured server. Anyone with the link can watch until it expires or
-  you revoke it in **Shared Links**. See [docs/SHARING.md](docs/SHARING.md).
+- **Create Private Link** uploads a web copy (H.264, up to 1080p, 30 fps)
+  to your configured server. Anyone with both the link and password can
+  watch until expiry or revocation in **Shared Links**. GitHub hosts the app
+  source and releases. Recordings stay out of GitHub. See [sharing](docs/SHARING.md).
 
 ### Local vs. hosted
 
@@ -71,8 +72,8 @@ MP4 and shared copies combine both tracks for playback.
 \* On-device recognition. macOS may download a speech model the first time you use
 a language.
 
-Click **Create Share Link** to upload a recording to the displayed server.
-**Retry** resumes an interrupted upload on that server. **Copy Link** only
+Click **Upload & Copy Link** to upload a recording to the displayed server.
+**Retry** asks for a password again and resumes an interrupted upload on that server. **Copy Link** only
 copies a live URL. Switching servers requires a new sharing action.
 
 With the camera bubble enabled, Mango Loom temporarily records the camera
@@ -143,7 +144,7 @@ Sources/MangoLoom/          the app (AppKit + SwiftUI, ScreenCaptureKit, AVFound
   Export/                   MP4 export (compatible + web profiles)
   Sharing/                  optional share-link client
 Tests/MangoLoomTests/       XCTest
-share-server/               optional self-hosted share server (Cloudflare Workers + R2 + D1)
+share-server/               optional Cloudflare Worker for password-protected video links
 docs/                       sharing, maintainers
 packaging/                  icon and DMG background generators, entitlements
 ```

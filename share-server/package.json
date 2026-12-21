@@ -12,6 +12,7 @@
     "types": "wrangler types",
     "test:swift": "node test/swift-integration.mjs",
     "test:browser": "node test/browser-playback.mjs",
+    "test:private": "MANGO_PRIVATE=1 npm test && MANGO_PRIVATE=1 npm run test:browser",
     "test:all": "npm test && npm run test:swift && npm run test:browser"
   },
   "devDependencies": {

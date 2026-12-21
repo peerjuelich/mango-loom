@@ -1,6 +1,8 @@
 import XCTest
 @testable import MangoLoom
 
+let testAccess = ShareAccess(password: "Test recording 🔐", ttlSeconds: 3600)
+
 /// In-memory stand-in for the share server, with failure injection. Mirrors
 /// the real server's contract (idempotent create on clientRef, resumable
 /// parts, revoke). The real server is covered by share-server/test and by
@@ -16,6 +18,8 @@ actor FakeShareServer {
     var failPart: [Int: Int] = [:]          // part → how many more times to fail
     var registerCalls = 0
     var configCalls = 0
+    var privateLinks: Bool? = true
+    func emulateLegacyServer() { privateLinks = nil }
 
     func setFailures(_ f: [Int: Int]) { failPart = f }
     func setMaxUpload(_ b: Int64) { maxUploadBytes = b }
@@ -24,7 +28,7 @@ actor FakeShareServer {
         configCalls += 1
         return ShareServerConfig(maxUploadBytes: maxUploadBytes, partSizeBytes: partSize, linkTtlDays: 30,
                                  maxVideosPerUploader: 25, maxStorageBytesPerUploader: 1_000_000_000,
-                                 registration: "open", visibility: "Anyone with the link can watch.", retention: "30 days")
+                                 registration: "open", visibility: "Password required.", retention: "30 days", privateLinks: privateLinks)
     }
 
     func register() -> String {
@@ -107,7 +111,7 @@ actor FakeShareServer {
                     sizeBytes: size, durationSeconds: nil, partSizeBytes: partSize,
                     partCount: Int((size + partSize - 1) / partSize),
                     createdAt: "2026-11-29T10:00:00.000Z", readyAt: nil,
-                    expiresAt: "2099-12-29T10:00:00.000Z", deletedAt: nil, receivedParts: received)
+                    expiresAt: "2099-12-29T10:00:00.000Z", deletedAt: nil, receivedParts: received, passwordProtected: true, ttlSeconds: 3600)
     }
 }
 
@@ -115,7 +119,7 @@ struct FakeShareAPI: ShareAPI {
     let server: FakeShareServer
     func config() async throws -> ShareServerConfig { await server.config() }
     func register(code: String?) async throws -> String { await server.register() }
-    func createVideo(token: String, clientRef: String, title: String, sizeBytes: Int64, durationSeconds: Double?, restart: Bool) async throws -> RemoteVideo {
+    func createVideo(token: String, clientRef: String, title: String, sizeBytes: Int64, durationSeconds: Double?, restart: Bool, proof: String, ttlSeconds: Int) async throws -> RemoteVideo {
         try await server.create(token: token, clientRef: clientRef, title: title, size: sizeBytes, restart: restart)
     }
     func uploadPart(token: String, videoID: String, partNumber: Int, data: Data, progress: @escaping @Sendable (Int64) -> Void) async throws {
@@ -171,17 +175,36 @@ final class ShareCoordinatorTests: XCTestCase {
         return try await SyntheticRecording.make(in: dir.appendingPathComponent("rec"), o)
     }
 
+    func testPasswordAndPrivateServerRequiredBeforeRegistration() async throws {
+        let file = dir.appendingPathComponent("fixture.mov")
+        try Data([1]).write(to: file)
+        let c = makeCoordinator()
+        await c.shareAndWait(file, access: ShareAccess(password: "short", ttlSeconds: 3600))
+        XCTAssertEqual(apiMade, 0)
+        await server.emulateLegacyServer()
+        await c.shareAndWait(file, access: testAccess)
+        XCTAssertEqual(c.lastMessage, ShareError.outdatedServer.localizedDescription)
+        let count = await server.registerCalls
+        XCTAssertEqual(count, 0)
+        XCTAssertTrue(clipboard.all.isEmpty)
+    }
+
     func testShareUploadsWebCopyCopiesLinkAndLeavesOriginalAlone() async throws {
         let rec = try await recording()
         let before = try Data(contentsOf: rec)
         let c = makeCoordinator()
-        await c.shareAndWait(rec)
+        await c.shareAndWait(rec, access: testAccess)
 
         guard case .ready(let link) = c.phase(for: rec) else { return XCTFail("phase: \(c.phase(for: rec))") }
         XCTAssertEqual(clipboard.all, [link.absoluteString], "link copied exactly once, when ready")
         XCTAssertEqual(try Data(contentsOf: rec), before, "original recording unchanged")
         let r = try XCTUnwrap(c.record(for: rec))
         XCTAssertEqual(r.status, .ready)
+        XCTAssertTrue(r.passwordProtected == true)
+        XCTAssertEqual(r.ttlSeconds, 3600)
+        let storedState = try String(contentsOf: c.store.directory.appendingPathComponent("shares.json"), encoding: .utf8)
+        let proof = try await testAccess.proof(for: r.clientRef)
+        XCTAssertFalse(storedState.contains(testAccess.password) || storedState.contains(proof))
         XCTAssertFalse(FileManager.default.fileExists(atPath: c.store.cachedUpload(for: r.clientRef).path), "temp copy removed")
         let creates = await server.createCalls
         XCTAssertEqual(creates.count, 1)
@@ -191,7 +214,7 @@ final class ShareCoordinatorTests: XCTestCase {
         let parts = await server.partUploads
         XCTAssertGreaterThan(parts.count, 1, "fixture should need several parts")
         XCTAssertEqual(parts, Array(1 ... parts.count))
-        XCTAssertTrue(c.lastMessage?.contains("Anyone with the link can watch") == true)
+        XCTAssertTrue(c.lastMessage?.contains("Share the password separately") == true)
     }
 
     func testFailedUploadKeepsFileAndRetryResumesSameLinkWithoutDuplicates() async throws {
@@ -200,7 +223,7 @@ final class ShareCoordinatorTests: XCTestCase {
         await server.setFailures([2: 1])
         let c = makeCoordinator()
         c.maxPartAttempts = 1                       // surface the failure instead of auto-retrying
-        await c.shareAndWait(rec)
+        await c.shareAndWait(rec, access: testAccess)
 
         guard case .failed(let msg) = c.phase(for: rec) else { return XCTFail("expected failure, got \(c.phase(for: rec))") }
         XCTAssertTrue(msg.contains("safe on this Mac"), msg)
@@ -210,7 +233,7 @@ final class ShareCoordinatorTests: XCTestCase {
         XCTAssertEqual(failed.status, .failed)
         XCTAssertTrue(FileManager.default.fileExists(atPath: c.store.cachedUpload(for: failed.clientRef).path), "upload copy kept for retry")
 
-        await c.shareAndWait(rec)                   // Retry
+        await c.shareAndWait(rec, access: testAccess)                   // Retry
         guard case .ready(let link) = c.phase(for: rec) else { return XCTFail("retry: \(c.phase(for: rec))") }
         let r = try XCTUnwrap(c.record(for: rec))
         XCTAssertEqual(r.clientRef, failed.clientRef)
@@ -229,7 +252,7 @@ final class ShareCoordinatorTests: XCTestCase {
         await server.setFailures([1: 2, 3: 1])
         let c = makeCoordinator()
         c.maxPartAttempts = 3
-        await c.shareAndWait(rec)
+        await c.shareAndWait(rec, access: testAccess)
         guard case .ready = c.phase(for: rec) else { return XCTFail("\(c.phase(for: rec))") }
         let creates = await server.createCalls
         XCTAssertEqual(creates.count, 1)
@@ -238,9 +261,9 @@ final class ShareCoordinatorTests: XCTestCase {
     func testSharingAgainCopiesTheExistingLinkWithoutUploading() async throws {
         let rec = try await recording()
         let c = makeCoordinator()
-        await c.shareAndWait(rec)
+        await c.shareAndWait(rec, access: testAccess)
         let parts = await server.partUploads.count
-        await c.shareAndWait(rec)
+        await c.shareAndWait(rec, access: testAccess)
         let partsAfter = await server.partUploads.count
         let creates = await server.createCalls.count
         XCTAssertEqual(parts, partsAfter)
@@ -252,7 +275,7 @@ final class ShareCoordinatorTests: XCTestCase {
     func testNoServerConfiguredNeverTouchesTheNetwork() async throws {
         let rec = try await recording()
         let c = makeCoordinator(server: "")
-        await c.shareAndWait(rec)
+        await c.shareAndWait(rec, access: testAccess)
         guard case .failed(let msg) = c.phase(for: rec) else { return XCTFail() }
         XCTAssertTrue(msg.contains("Sharing isn't set up"), msg)
         XCTAssertEqual(apiMade, 0)
@@ -262,7 +285,7 @@ final class ShareCoordinatorTests: XCTestCase {
     func testPlainHTTPToARemoteHostIsRefused() async throws {
         let rec = try await recording()
         let c = makeCoordinator(server: "http://share.example.com")
-        await c.shareAndWait(rec)
+        await c.shareAndWait(rec, access: testAccess)
         guard case .failed(let msg) = c.phase(for: rec) else { return XCTFail() }
         XCTAssertTrue(msg.contains("https://"), msg)
         XCTAssertEqual(apiMade, 0)
@@ -272,7 +295,7 @@ final class ShareCoordinatorTests: XCTestCase {
         let rec = try await recording()
         await server.setMaxUpload(10_000)
         let c = makeCoordinator()
-        await c.shareAndWait(rec)
+        await c.shareAndWait(rec, access: testAccess)
         guard case .failed(let msg) = c.phase(for: rec) else { return XCTFail("\(c.phase(for: rec))") }
         XCTAssertTrue(msg.contains("too long to share"), msg)
         let creates = await server.createCalls
@@ -283,7 +306,7 @@ final class ShareCoordinatorTests: XCTestCase {
     func testRevokeThenShareAgainMakesANewLink() async throws {
         let rec = try await recording()
         let c = makeCoordinator()
-        await c.shareAndWait(rec)
+        await c.shareAndWait(rec, access: testAccess)
         let first = try XCTUnwrap(c.record(for: rec))
         await c.revokeLink(for: rec)
         XCTAssertEqual(c.record(for: rec)?.status, .revoked)
@@ -292,7 +315,7 @@ final class ShareCoordinatorTests: XCTestCase {
         let revoked = await server.videos[first.videoID!]?.remote.status
         XCTAssertEqual(revoked, "revoked")
 
-        await c.shareAndWait(rec)
+        await c.shareAndWait(rec, access: testAccess)
         let second = try XCTUnwrap(c.record(for: rec))
         XCTAssertNotEqual(second.clientRef, first.clientRef)
         XCTAssertNotEqual(second.videoID, first.videoID)
@@ -303,7 +326,7 @@ final class ShareCoordinatorTests: XCTestCase {
         let rec = try await recording()
         let c = makeCoordinator()
         c.inviteCode = "first-server"
-        await c.shareAndWait(rec)
+        await c.shareAndWait(rec, access: testAccess)
         let first = try XCTUnwrap(c.record(for: rec))
         XCTAssertEqual(first.status, .ready)
         c.serverAddress = "https://second.test"
@@ -315,7 +338,7 @@ final class ShareCoordinatorTests: XCTestCase {
         XCTAssertEqual(creates.count, 1)
         XCTAssertNil(c.record(for: rec))
 
-        await c.shareAndWait(rec)
+        await c.shareAndWait(rec, access: testAccess)
         let second = try XCTUnwrap(c.record(for: rec))
         XCTAssertNotEqual(first.clientRef, second.clientRef)
         c.serverAddress = "https://share.test"
@@ -329,10 +352,10 @@ final class ShareCoordinatorTests: XCTestCase {
         let b = dir.appendingPathComponent("other.mov")
         try FileManager.default.copyItem(at: a, to: b)
         let c = makeCoordinator()
-        c.share(a)
-        c.share(b)
-        await c.shareAndWait(a)
-        await c.shareAndWait(b)
+        c.share(a, access: testAccess)
+        c.share(b, access: testAccess)
+        await c.shareAndWait(a, access: testAccess)
+        await c.shareAndWait(b, access: testAccess)
         XCTAssertEqual(c.record(for: a)?.status, .ready)
         XCTAssertEqual(c.record(for: b)?.status, .ready)
         let calls = await server.registerCalls
@@ -343,7 +366,7 @@ final class ShareCoordinatorTests: XCTestCase {
     func testRemoteRevocationClearsLibraryAndCopyDoesNotReshare() async throws {
         let rec = try await recording()
         let c = makeCoordinator()
-        await c.shareAndWait(rec)
+        await c.shareAndWait(rec, access: testAccess)
         let id = try XCTUnwrap(c.record(for: rec)?.videoID)
         let token = try XCTUnwrap(c.store.token(for: "https://share.test"))
         _ = try await server.revoke(token: token, id: id)

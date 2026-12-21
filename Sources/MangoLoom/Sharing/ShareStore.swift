@@ -13,6 +13,8 @@ struct ShareRecord: Codable, Equatable, Sendable {
     var url: String?
     var status: Status
     var expiresAt: String?
+    var passwordProtected: Bool?
+    var ttlSeconds: Int?
     var lastError: String?
     /// True once any part may have reached the server — a re-encoded file must
     /// then restart the upload instead of resuming it.

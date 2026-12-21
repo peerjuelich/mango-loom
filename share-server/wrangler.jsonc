@@ -49,8 +49,6 @@
   // Locally they come from .dev.vars, created by `npm run setup`.
 
   "observability": {
-    "enabled": true,
-    "head_sampling_rate": 1,
-    "traces": { "enabled": true, "head_sampling_rate": 0.1 }
+    "enabled": false
   }
 }

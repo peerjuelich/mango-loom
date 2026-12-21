@@ -5,3 +5,5 @@ node_modules/
 .env
 .env.*
 test/.fixtures/
+
+wrangler.personal.local.json

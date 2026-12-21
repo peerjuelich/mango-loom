@@ -29,7 +29,7 @@ final class ShareIntegrationTests: XCTestCase {
         let original = try Data(contentsOf: rec)
 
         // 1. The connection drops during part 2 → clear failure, nothing lost.
-        await c.shareAndWait(rec)
+        await c.shareAndWait(rec, access: testAccess)
         guard case .failed(let msg) = c.phase(for: rec) else { return XCTFail("expected failure, got \(c.phase(for: rec))") }
         print("FAILED AS EXPECTED: \(msg)")
         XCTAssertEqual(clipboard.all, [])
@@ -40,7 +40,7 @@ final class ShareIntegrationTests: XCTestCase {
         XCTAssertGreaterThan(uploadSize, 2 * 5 * 1024 * 1024, "fixture must span 3+ parts")
 
         // 2. Retry → resumes, one link, copied.
-        await c.shareAndWait(rec)
+        await c.shareAndWait(rec, access: testAccess)
         guard case .ready(let link) = c.phase(for: rec) else { return XCTFail("retry: \(c.phase(for: rec))") }
         let done = try XCTUnwrap(c.record(for: rec))
         XCTAssertEqual(done.videoID, failed.videoID, "retry reused the same video")
@@ -50,13 +50,27 @@ final class ShareIntegrationTests: XCTestCase {
         XCTAssertEqual(c.links.first?.status, "ready")
         XCTAssertEqual(c.links.first?.sizeBytes, uploadSize)
 
-        // 3. A stranger (no cookies, no token) can watch it.
+        // 3. A new viewer must unlock before playback.
         let page = link.absoluteString.replacingOccurrences(of: proxy, with: direct)
         let anon = URLSession(configuration: .ephemeral)
         let (html, resp) = try await anon.data(from: URL(string: page)!)
         XCTAssertEqual((resp as? HTTPURLResponse)?.statusCode, 200)
-        let text = String(decoding: html, as: UTF8.self)
-        XCTAssertTrue(text.contains("Anyone with this link can watch"))
+        let locked = String(decoding: html, as: UTF8.self)
+        XCTAssertTrue(locked.contains("Private recording"))
+        XCTAssertFalse(locked.contains("<video"))
+        XCTAssertFalse(locked.contains(testAccess.password))
+        let viewerURL = try XCTUnwrap(URL(string: page))
+        var unlock = URLRequest(url: viewerURL)
+        unlock.httpMethod = "POST"
+        unlock.setValue(direct, forHTTPHeaderField: "Origin")
+        unlock.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let proof = try await testAccess.proof(for: done.clientRef)
+        unlock.httpBody = try JSONEncoder().encode(["proof": proof])
+        let (_, accepted) = try await anon.data(for: unlock)
+        XCTAssertEqual((accepted as? HTTPURLResponse)?.statusCode, 204)
+        let (player, _) = try await anon.data(from: viewerURL)
+        let text = String(decoding: player, as: UTF8.self)
+        XCTAssertTrue(text.contains("Password protected"))
         let src = try XCTUnwrap(text.range(of: #"src="([^"]+)""#, options: .regularExpression).map {
             String(text[$0]).dropFirst(5).dropLast().replacingOccurrences(of: "&amp;", with: "&")
         })

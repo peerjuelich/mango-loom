@@ -10,7 +10,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { join } from "node:path";
-import { ROOT, startServer, r2ObjectExists } from "./server.mjs";
+import { ROOT, startServer, storageObjectExists } from "./server.mjs";
 
 const MiB = 1024 * 1024;
 const PART = 5 * MiB;
@@ -33,12 +33,25 @@ const quickTimeMOV = () => fixture("clip.mov", ["-f", "lavfi", "-i", "testsrc2=s
 const TITLE = "<script>alert(1)</script> Demo";
 const sha = (b) => createHash("sha256").update(b).digest("hex");
 
+const proof = "a".repeat(64);
+const unlock = (url, key = proof) => fetch(url, {
+  method: "POST", headers: {Origin: new URL(url).origin, "Content-Type": "application/json"},
+  body: JSON.stringify({proof:key}),
+});
+async function viewer(url) {
+  const res = await unlock(url);
+  assert.equal(res.status, 204);
+  const cookie = res.headers.get("set-cookie");
+  assert.match(cookie, /HttpOnly; SameSite=Strict/);
+  return (url, options = {}) => fetch(url, {...options, headers:{...options.headers, Cookie:cookie.split(";")[0]}});
+}
+
 function client(origin, token) {
   const h = (extra = {}) => ({ ...(token ? { Authorization: `Bearer ${token}` } : {}), ...extra });
   return {
     get: (p) => fetch(origin + p, { headers: h() }),
     del: (p) => fetch(origin + p, { method: "DELETE", headers: h() }),
-    post: (p, body) => fetch(origin + p, { method: "POST", headers: h({ "Content-Type": "application/json" }), body: JSON.stringify(body ?? {}) }),
+    post: (p, body) => fetch(origin + p, { method: "POST", headers: h({ "Content-Type": "application/json" }), body: JSON.stringify(p === "/api/videos" ? {proof, ttlSeconds: 3600, ...body} : body ?? {}) }),
     put: (p, bytes) => fetch(origin + p, { method: "PUT", headers: h({ "Content-Type": "application/octet-stream" }), body: bytes }),
   };
 }
@@ -88,7 +101,7 @@ describe("share server (limits, upload, playback, revoke)", () => {
   });
   after(async () => { await srv?.stop(); });
 
-  let video, big, src;
+  let video, big, src, watch;
 
   test("config is public and reports enforced limits", async () => {
     const r = await fetch(`${srv.origin}/api/config`);
@@ -96,7 +109,7 @@ describe("share server (limits, upload, playback, revoke)", () => {
     assert.equal(c.partSizeBytes, PART);
     assert.equal(c.maxUploadBytes, 40e6);
     assert.equal(c.registration, "code");
-    assert.match(c.visibility, /Anyone with the link/);
+    assert.equal(c.privateLinks, true);
   });
 
   test("registration needs the invite code; tokens are required for the API", async () => {
@@ -117,6 +130,9 @@ describe("share server (limits, upload, playback, revoke)", () => {
     assert.equal((await A.post("/api/videos", { ...base, sizeBytes: 0 })).status, 400);
     assert.equal((await A.post("/api/videos", { ...base, sizeBytes: 1.5 })).status, 400);
     assert.equal((await A.post("/api/videos", { ...base, clientRef: "../../x" })).status, 400);
+    for (const bad of [{proof:undefined}, {proof:"bad"}, {ttlSeconds:0}, {ttlSeconds:31 * 86400}]) {
+      assert.equal((await A.post("/api/videos", {...base, ...bad})).status, 400);
+    }
     const tooBig = await A.post("/api/videos", { ...base, sizeBytes: 41e6 });
     assert.equal(tooBig.status, 413);
     assert.match((await tooBig.json()).message, /share limit is 40 MB/);
@@ -181,6 +197,9 @@ describe("share server (limits, upload, playback, revoke)", () => {
     const ready = await done.json();
     assert.equal(ready.status, "ready");
     assert.equal(ready.url, video.url);
+    assert.equal(ready.passwordProtected, true);
+    assert.equal(Date.parse(ready.expiresAt) - Date.parse(ready.readyAt), 3600000);
+    assert.ok(!JSON.stringify(ready).includes(proof));
     // Completing / creating again returns the same link.
     assert.equal((await (await A.post(`/api/videos/${video.id}/complete`)).json()).url, video.url);
     assert.equal((await (await A.post("/api/videos", { clientRef: video.clientRef, title: TITLE, sizeBytes: big.length, contentType: "video/mp4" })).json()).url, video.url);
@@ -197,18 +216,27 @@ describe("share server (limits, upload, playback, revoke)", () => {
     assert.equal((await (await B.get("/api/videos")).json()).videos.length, 0);
   });
 
-  test("anyone with the link can watch without an account; page is private-by-link", async () => {
-    const r = await fetch(video.url); // no cookies, no auth
+  test("the link alone reveals neither the title nor playback", async () => {
+    const gate = await (await fetch(video.url)).text();
+    assert.match(gate, /Private recording/);
+    assert.doesNotMatch(gate, /Demo|<video|\/m\//);
+    assert.equal((await unlock(video.url, "b".repeat(64))).status, 403);
+    assert.equal((await fetch(video.url.replace("/v/","/api/play/"))).status, 403);
+    watch = await viewer(video.url);
+    const r = await watch(video.url);
     assert.equal(r.status, 200);
     assert.match(r.headers.get("content-security-policy"), /default-src 'none'/);
     assert.match(r.headers.get("x-robots-tag"), /noindex/);
     assert.equal(r.headers.get("cache-control"), "no-store");
     assert.equal(r.headers.get("referrer-policy"), "no-referrer");
     const html = await r.text();
-    assert.match(html, /Anyone with this link can watch · Expires/);
+    assert.match(html, /Password protected · Expires/);
     assert.ok(!html.includes("<script>alert(1)"), "title must be HTML-escaped");
     assert.ok(html.includes("&lt;script&gt;alert(1)&lt;/script&gt; Demo"));
     src = signedSrc(html);
+    assert.equal((await fetch(src)).status, 403, "forwarded signed URL needs a session");
+    assert.equal((await fetch(src, {method:"HEAD"})).status, 403);
+    assert.equal((await fetch(src, {headers:{Range:"bytes=0-10"}})).status, 403);
     const robots = await (await fetch(`${srv.origin}/robots.txt`)).text();
     assert.match(robots, /Disallow: \//);
     const landing = await (await fetch(`${srv.origin}/`)).text();
@@ -216,7 +244,7 @@ describe("share server (limits, upload, playback, revoke)", () => {
   });
 
   test("media streams with byte ranges (seeking) and matches the upload exactly", async () => {
-    const full = await fetch(src);
+    const full = await watch(src);
     assert.equal(full.status, 200);
     assert.equal(full.headers.get("content-type"), "video/mp4");
     assert.equal(full.headers.get("accept-ranges"), "bytes");
@@ -224,26 +252,26 @@ describe("share server (limits, upload, playback, revoke)", () => {
     assert.match(full.headers.get("cache-control"), /no-store/);
     assert.equal(sha(Buffer.from(await full.arrayBuffer())), sha(big));
 
-    const head = await fetch(src, { headers: { Range: "bytes=0-99" } });
+    const head = await watch(src, { headers: { Range: "bytes=0-99" } });
     assert.equal(head.status, 206);
     assert.equal(head.headers.get("content-range"), `bytes 0-99/${big.length}`);
     assert.deepEqual(Buffer.from(await head.arrayBuffer()), big.subarray(0, 100));
 
     const seek = big.length - 1_000_000; // a jump near the end, spanning parts 2→3
-    const mid = await fetch(src, { headers: { Range: `bytes=${seek}-` } });
+    const mid = await watch(src, { headers: { Range: `bytes=${seek}-` } });
     assert.equal(mid.status, 206);
     assert.equal(mid.headers.get("content-range"), `bytes ${seek}-${big.length - 1}/${big.length}`);
     assert.equal(sha(Buffer.from(await mid.arrayBuffer())), sha(big.subarray(seek)));
 
-    const across = await fetch(src, { headers: { Range: `bytes=${PART - 10}-${PART + 9}` } });
+    const across = await watch(src, { headers: { Range: `bytes=${PART - 10}-${PART + 9}` } });
     assert.deepEqual(Buffer.from(await across.arrayBuffer()), big.subarray(PART - 10, PART + 10));
 
-    const suffix = await fetch(src, { headers: { Range: "bytes=-500" } });
+    const suffix = await watch(src, { headers: { Range: "bytes=-500" } });
     assert.equal(suffix.status, 206);
     assert.deepEqual(Buffer.from(await suffix.arrayBuffer()), big.subarray(big.length - 500));
 
-    assert.equal((await fetch(src, { headers: { Range: `bytes=${big.length}-` } })).status, 416);
-    const h = await fetch(src, { method: "HEAD" });
+    assert.equal((await watch(src, { headers: { Range: `bytes=${big.length}-` } })).status, 416);
+    const h = await watch(src, { method: "HEAD" });
     assert.equal(h.status, 200);
     assert.equal(Number(h.headers.get("content-length")), big.length);
   });
@@ -252,14 +280,14 @@ describe("share server (limits, upload, playback, revoke)", () => {
     const u = new URL(src);
     const s = u.searchParams.get("s");
     const bad = new URL(src); bad.searchParams.set("s", (s[0] === "A" ? "B" : "A") + s.slice(1));
-    assert.equal((await fetch(bad)).status, 403);
+    assert.equal((await watch(bad)).status, 403);
     const past = new URL(src); past.searchParams.set("e", String(Math.floor(Date.now() / 1000) - 5));
-    assert.equal((await fetch(past)).status, 403);
+    assert.equal((await watch(past)).status, 403);
     const far = new URL(src); far.searchParams.set("e", String(Math.floor(Date.now() / 1000) + 86_400));
-    assert.equal((await fetch(far)).status, 403);
-    assert.equal((await fetch(`${u.origin}${u.pathname}`)).status, 403);
-    const fresh = await (await fetch(`${srv.origin}/api/play${new URL(video.url).pathname.slice(2)}`)).json();
-    assert.equal((await fetch(fresh.src, { headers: { Range: "bytes=0-9" } })).status, 206);
+    assert.equal((await watch(far)).status, 403);
+    assert.equal((await watch(`${u.origin}${u.pathname}`)).status, 403);
+    const fresh = await (await watch(`${srv.origin}/api/play${new URL(video.url).pathname.slice(2)}`)).json();
+    assert.equal((await watch(fresh.src, { headers: { Range: "bytes=0-9" } })).status, 206);
   });
 
   test("QuickTime / non-MP4 uploads are rejected and deleted", async () => {
@@ -269,7 +297,7 @@ describe("share server (limits, upload, playback, revoke)", () => {
     assert.equal(done.status, 422);
     assert.equal((await (await A.get(`/api/videos/${v.id}`)).json()).status, "rejected");
     assert.equal((await fetch(v.url)).status, 404);
-    assert.equal(r2ObjectExists(srv.persist, `videos/${v.id}.mp4`), false);
+    assert.equal(storageObjectExists(srv.persist, `videos/${v.id}.mp4`), false);
   });
 
   test("quotas: links per uploader, storage per uploader, total storage", async () => {
@@ -288,8 +316,15 @@ describe("share server (limits, upload, playback, revoke)", () => {
     assert.equal((await full.json()).error, "server_full");
   });
 
+  test("limits repeated unsuccessful attempts", async () => {
+    let response;
+    for (let i = 0; i < 11; i++) response = await unlock(video.url, "f".repeat(64));
+    assert.equal(response.status, 429);
+    assert.equal((await watch(src, {method:"HEAD"})).status, 200);
+  });
+
   test("revoking stops playback immediately, even with a still-valid media URL", async () => {
-    assert.equal(r2ObjectExists(srv.persist, `videos/${video.id}.mp4`), true);
+    assert.equal(storageObjectExists(srv.persist, `videos/${video.id}.mp4`), true);
     const r = await A.del(`/api/videos/${video.id}`);
     assert.equal(r.status, 200);
     const j = await r.json();
@@ -301,7 +336,7 @@ describe("share server (limits, upload, playback, revoke)", () => {
     assert.equal(page.status, 410);
     assert.match(await page.text(), /no longer available/);
     assert.equal((await fetch(`${srv.origin}/api/play${new URL(video.url).pathname.slice(2)}`)).status, 410);
-    assert.equal(r2ObjectExists(srv.persist, `videos/${video.id}.mp4`), false, "bytes deleted from R2");
+    assert.equal(storageObjectExists(srv.persist, `videos/${video.id}.mp4`), false, "stored bytes deleted");
     // Revoking again is harmless; re-sharing the same clientRef needs a new link.
     assert.equal((await A.del(`/api/videos/${video.id}`)).status, 200);
     assert.equal((await A.post("/api/videos", { clientRef: video.clientRef, title: TITLE, sizeBytes: big.length, contentType: "video/mp4" })).status, 409);
@@ -322,33 +357,34 @@ describe("share server (expiry and cleanup)", () => {
 
   test("short-lived media URLs expire; the page hands out fresh ones; links expire and are cleaned up", async () => {
     const mp4 = smallMP4();
-    const v = await (await api.post("/api/videos", { clientRef: "eeeeeeee-0000-0000-0000-000000000001", title: "exp", sizeBytes: mp4.length, contentType: "video/mp4" })).json();
+    const v = await (await api.post("/api/videos", { clientRef: "eeeeeeee-0000-0000-0000-000000000001", title: "exp", ttlSeconds: LINK_TTL_S, sizeBytes: mp4.length, contentType: "video/mp4" })).json();
     assert.equal(v.partCount, 1);
     assert.equal((await uploadAll(api, v, mp4)).status, 200);
-    const stale = await api.post("/api/videos", { clientRef: "eeeeeeee-0000-0000-0000-000000000002", title: "never finished", sizeBytes: 9e6, contentType: "video/mp4" });
+    const stale = await api.post("/api/videos", { clientRef: "eeeeeeee-0000-0000-0000-000000000002", title: "never finished", ttlSeconds: LINK_TTL_S, sizeBytes: 9e6, contentType: "video/mp4" });
     const staleV = await stale.json();
 
-    const page = await fetch(v.url);
+    const watch = await viewer(v.url);
+    const page = await watch(v.url);
     assert.equal(page.status, 200);
     const oldSrc = signedSrc(await page.text());
-    assert.equal((await fetch(oldSrc, { headers: { Range: "bytes=0-9" } })).status, 206);
+    assert.equal((await watch(oldSrc, { headers: { Range: "bytes=0-9" } })).status, 206);
 
     await new Promise((r) => setTimeout(r, (PLAY_TTL_S + 1.5) * 1000));
-    assert.equal((await fetch(oldSrc, { headers: { Range: "bytes=0-9" } })).status, 403, "old media URL expired");
-    const fresh = await (await fetch(`${srv.origin}/api/play${new URL(v.url).pathname.slice(2)}`)).json();
-    assert.equal((await fetch(fresh.src, { headers: { Range: "bytes=0-9" } })).status, 206, "page can refresh while the link is live");
+    assert.equal((await watch(oldSrc, { headers: { Range: "bytes=0-9" } })).status, 403, "old media URL expired");
+    const fresh = await (await watch(`${srv.origin}/api/play${new URL(v.url).pathname.slice(2)}`)).json();
+    assert.equal((await watch(fresh.src, { headers: { Range: "bytes=0-9" } })).status, 206, "page can refresh while the link is live");
 
     await new Promise((r) => setTimeout(r, (LINK_TTL_S - PLAY_TTL_S) * 1000));
-    assert.equal((await fetch(v.url)).status, 410, "link expired (enforced at request time, before cleanup runs)");
-    assert.equal((await fetch(fresh.src, { headers: { Range: "bytes=0-9" } })).status, 403);
-    assert.equal(r2ObjectExists(srv.persist, `videos/${v.id}.mp4`), true, "bytes still there until the sweep");
+    assert.equal((await watch(v.url)).status, 410, "link expired (enforced at request time, before cleanup runs)");
+    assert.equal((await watch(fresh.src, { headers: { Range: "bytes=0-9" } })).status, 403);
+    assert.equal(storageObjectExists(srv.persist, `videos/${v.id}.mp4`), true, "bytes still there until the sweep");
 
     assert.equal((await fetch(`${srv.origin}/__scheduled?cron=17+*+*+*+*`)).status, 200);
     await new Promise((r) => setTimeout(r, 500));
     const list = (await (await api.get("/api/videos")).json()).videos;
     assert.equal(list.find((x) => x.id === v.id).status, "expired");
     assert.equal(list.find((x) => x.id === staleV.id).status, "abandoned");
-    assert.equal(r2ObjectExists(srv.persist, `videos/${v.id}.mp4`), false, "expired bytes deleted by the sweep");
+    assert.equal(storageObjectExists(srv.persist, `videos/${v.id}.mp4`), false, "expired bytes deleted by the sweep");
 
     await new Promise((r) => setTimeout(r, 3500));
     await fetch(`${srv.origin}/__scheduled?cron=17+*+*+*+*`);

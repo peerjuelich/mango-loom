@@ -43,17 +43,19 @@ final class UIRenderTests: XCTestCase {
         share.serverAddress = "https://share.example.com"
         try await render(detail(), "2-detail-consent", outDir)
 
+        try await render(PrivateShareSheet(share: share, recording: rec), "14-private-link", outDir)
+
         // 3. Save as MP4 done + link ready.
         saver.export(rec, to: dir.appendingPathComponent("Mango Loom 2026-11-29 at 14.02.11.mp4"))
         for _ in 0..<200 { if case .exporting = saver.phase(for: rec) { try await Task.sleep(nanoseconds: 50_000_000) } else if case .idle = saver.phase(for: rec) { try await Task.sleep(nanoseconds: 50_000_000) } else { break } }
-        await share.shareAndWait(rec)
+        await share.shareAndWait(rec, access: testAccess)
         try await render(detail(), "3-detail-saved-and-shared", outDir)
 
         // 4. Upload failure message.
         let rec2 = try await SyntheticRecording.make(in: dir.appendingPathComponent("rec2"), name: "Mango Loom failed upload.mov", o)
         await server.setFailures([1: 99])
         share.maxPartAttempts = 1
-        await share.shareAndWait(rec2)
+        await share.shareAndWait(rec2, access: testAccess)
         try await render(RecordingDetailView(recording: Recording(url: rec2, date: Date()), library: library, saver: saver, share: share)
             .padding(20).frame(width: 760), "4-detail-upload-failed", outDir)
 

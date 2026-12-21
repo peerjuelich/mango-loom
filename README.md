@@ -51,6 +51,13 @@ Click **Create Share Link** to upload a recording to the displayed server.
 **Retry** resumes an interrupted upload on that server. **Copy Link** only
 copies a live URL. Switching servers requires a new sharing action.
 
+With the camera bubble enabled, Mango Loom temporarily records the camera
+separately so the face stays in the video during full-screen transitions. It
+combines the tracks when you finish. Allow extra disk space and time for this
+step. The temporary camera file contains the uncropped camera view and is
+removed after processing. If the camera cannot be combined, the screen
+recording is still saved. Edit later projects retain both tracks.
+
 If a save fails, Mango Loom keeps unsaved clips in hidden staging folders
 under `~/Movies/Mango Loom/`. Restore access to Downloads, free up space if
 needed and reopen the app to retry recovery.

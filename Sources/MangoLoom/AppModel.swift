@@ -169,6 +169,7 @@ final class AppModel: ObservableObject {
     @Published var phase: RecordingPhase = .idle
     @Published var isStarting = false
     @Published var isSaving = false
+    @Published var cameraProgress: Double?
     /// Camera bubble is shown for positioning, but capture hasn't started yet.
     @Published var armed = false
     @Published var elapsed: TimeInterval = 0

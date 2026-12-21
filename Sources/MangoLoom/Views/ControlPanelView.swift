@@ -201,7 +201,11 @@ struct ControlPanelView: View {
             switch model.phase {
             case .idle:
                 if model.isSaving {
-                    ProgressView("Saving recording…")
+                    if let progress = model.cameraProgress {
+                        ProgressView("Adding camera to recording…", value: progress)
+                    } else {
+                        ProgressView("Saving recording…")
+                    }
                 } else if model.armed {
                     Text("Drag the camera into place, then press ● on it to record — or Start below.")
                         .font(.caption).foregroundStyle(.secondary)

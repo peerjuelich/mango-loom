@@ -21,6 +21,7 @@ enum SyntheticRecording {
         /// Fast vertical scroll through a dense random texture — a realistic
         /// worst case for screen content (scrolling a detailed page/photo).
         var noisy = false
+        var greenScreen = false
     }
 
     static func make(in dir: URL, name: String = "Mango Loom test.mov", _ o: Options = Options()) async throws -> URL {
@@ -120,6 +121,15 @@ enum SyntheticRecording {
         guard let base = CVPixelBufferGetBaseAddress(pb) else { return }
         let bpr = CVPixelBufferGetBytesPerRow(pb)
         let p = base.assumingMemoryBound(to: UInt8.self)
+        if o.greenScreen {
+            for y in 0..<o.height {
+                let row = p + y * bpr
+                for x in 0..<o.width {
+                    row[4*x] = 0; row[4*x+1] = 255; row[4*x+2] = 0; row[4*x+3] = 255
+                }
+            }
+            return
+        }
         if o.noisy {
             let rowBytes = o.width * 4
             let shift = (frame * 12) % o.height   // 12 px per frame ≈ 360 px/s at 30 fps

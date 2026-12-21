@@ -35,6 +35,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         didSet { model.isEditableSession = editableSession }
     }
     private var finishingEdit = false
+    private var quitAfterSave = false
     private var exportingEdit = false
     private var editableCamURL: URL?
     private var recordingMicID = ""        // mic bound at recording start
@@ -356,6 +357,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard recorder.isSaving, !editableSession else { return .terminateNow }
+        quitAfterSave = true
+        return .terminateLater
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
     }
@@ -366,7 +373,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // Camera bubble — the only window captured in the recording. Shown only
         // while a recording is active; all settings live in the main window.
         bubbleWindow = CameraBubbleWindow(previewLayer: camera.previewLayer)
-        bubbleWindow.onMove = { [weak self] in self?.layoutBubbleAttachments() }
+        bubbleWindow.onMove = { [weak self] in
+            self?.layoutBubbleAttachments()
+            self?.recordBubbleLayout()
+        }
         // Tapping your own face must always bring the controls (this was unwired
         // for several builds — clicking the bubble silently did nothing).
         bubbleWindow.onClick = { [weak self] in
@@ -486,8 +496,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard shouldShowBubble, bubbleShown else { return }
         restoreBubbleInSpace()
         spaceRefresh = Task { @MainActor [weak self] in
-            do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
-            self?.restoreBubbleInSpace()
+            // A trackpad swipe can stay between Spaces for several seconds.
+            // Recheck after the animation without changing the capture window ID.
+            for _ in 0..<12 {
+                do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+                guard let self, self.shouldShowBubble, self.bubbleShown, !NSApp.isHidden else { return }
+                if self.bubbleWindow.isOnActiveSpace && self.bubbleWindow.occlusionState.contains(.visible) &&
+                    self.bubbleControls.isOnActiveSpace { return }
+                self.restoreBubbleInSpace()
+            }
         }
     }
 
@@ -603,6 +620,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         model.onMirrorChange = { [weak self] on in
             self?.camera.setMirror(on)
+            self?.recordBubbleLayout()
             self?.presenterCamera?.setMirror(on)   // both preview layers, live
         }
         model.onBubbleEnabledChange = { [weak self] _ in self?.applyBubbleVisibilityAndLayout() }
@@ -659,9 +677,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
 
+        recorder.startBubble = { [weak self] url, params in
+            guard let self, !self.presenterSession, !self.editableSession,
+                  self.model.bubbleEnabled, !self.model.selectedCameraID.isEmpty else { return nil }
+            let display = NSScreen.screens.first { $0.displayID == CGMainDisplayID() }
+            let frame = params.region.map { self.globalRect(for: $0) } ?? display?.frame
+            guard let frame, !frame.isEmpty, self.camera.startRecording(to: url) else { return nil }
+            let layout = self.bubbleLayout(in: frame)
+            return BubbleTake(url: url, captureFrame: frame, layout: layout, start: BubbleTake.now) {
+                [camera = self.camera] in
+                guard await camera.stopRecording() == url else { return nil }
+                return camera.recordingStart
+            }
+        }
+
+        recorder.onCameraProgress = { [weak self] in self?.model.cameraProgress = $0 }
         recorder.onSavingChanged = { [weak self] saving in
             guard let self, !self.finishingEdit else { return }
             self.model.isSaving = saving
+            if !saving, self.quitAfterSave {
+                self.quitAfterSave = false
+                NSApp.reply(toApplicationShouldTerminate: true)
+            }
         }
         recorder.onPhaseChange = { [weak self] phase, message in
             guard let self else { return }
@@ -915,6 +952,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // MARK: Bubble
 
+    private func bubbleLayout(in frame: CGRect) -> BubbleLayout {
+        BubbleTake.layout(frame: bubbleWindow.frame, in: frame,
+                          circle: model.bubbleShape == .circle, mirror: model.mirrorCamera)
+    }
+
+    private func recordBubbleLayout() {
+        guard let take = recorder.currentBubble else { return }
+        take.update(bubbleLayout(in: take.captureFrame), at: BubbleTake.now)
+    }
+
     private func applyBubbleVisibilityAndLayout() {
         guard let bubbleWindow else { return }
         if presenterSession {   // presenter mode drives its own full-screen windows
@@ -1063,7 +1110,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // MARK: Recording
 
     private func currentParams() -> SegmentParams {
-        // The bubble must be on screen so ScreenCaptureKit can re-admit it.
+        // Retain the window ID for devices without a separate movie output.
         recorder.bubbleWindowNumber = model.bubbleEnabled ? bubbleWindow.windowNumber : nil
         return SegmentParams(
             micID: model.selectedMicID,

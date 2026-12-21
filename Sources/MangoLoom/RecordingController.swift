@@ -55,7 +55,7 @@ struct SegmentParams {
 /// Records the screen with ScreenCaptureKit. Pausing finalizes the current
 /// segment; continuing starts a new one; finishing stitches all segments into a
 /// single file (losslessly when possible). The capture filter excludes our own
-/// app's windows and re-admits only the camera bubble.
+/// windows. Standard camera recordings composite the face from a separate feed.
 @MainActor
 final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDelegate {
     /// A file-backed capture source lets integration tests drive the real
@@ -94,6 +94,7 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
     private(set) var isSaving = false
     var canStart: Bool { phase == .idle && !transitioning && !isSaving }
     var onSavingChanged: ((Bool) -> Void)?
+    var onCameraProgress: ((Double?) -> Void)?
     private(set) var rejectedRetake = false
     private var params: SegmentParams?
     private var sessionDir: URL?
@@ -129,8 +130,49 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
     /// Fired when capture starts but no video frames arrive — a silent non-recording.
     var onCaptureStalled: (() -> Void)?
 
-    /// `windowNumber` of the camera bubble window, set by AppDelegate.
+    /// Preview window used for presenter mode or when a camera track is unavailable.
     var bubbleWindowNumber: Int?
+    var startBubble: ((URL, SegmentParams) -> BubbleTake?)?
+    private(set) var currentBubble: BubbleTake?
+    private var bubbles: [URL: BubbleTake] = [:]
+    private weak var timingStream: SCStream?
+
+    private func prepareBubble(for screen: URL, params: SegmentParams) {
+        guard params.bubbleEnabled, !params.editable else { return }
+        let cameraURL = screen.deletingLastPathComponent().appendingPathComponent(".camera-\(UUID()).mov")
+        currentBubble = startBubble?(cameraURL, params)
+    }
+
+    /// Render only after the user finishes, so Pause and Continue stay quick.
+    /// Replace the clean segment only after verifying the composited movie.
+    private func renderBubbles(_ clips: [URL], quality: RecordingQuality) async -> Bool {
+        var complete = true
+        defer { onCameraProgress?(nil) }
+        for (index, clip) in clips.enumerated() {
+            guard let take = bubbles.removeValue(forKey: clip) else { continue }
+            let result = clip.deletingLastPathComponent().appendingPathComponent(".render-\(UUID()).mov")
+            defer {
+                take.remove()
+                try? FileManager.default.removeItem(at: result)
+            }
+            do {
+                guard availableBytes > Int64(Self.fileSize(clip)) + Self.lowDiskBytes else {
+                    throw CocoaError(.fileWriteOutOfSpace)
+                }
+                onCameraProgress?(Double(index) / Double(clips.count))
+                try await take.render(over: clip, to: result, quality: quality) { [weak self] fraction in
+                    self?.onCameraProgress?((Double(index) + fraction) / Double(clips.count))
+                }
+                guard await Self.validate(result).ok, rename(result.path, clip.path) == 0 else {
+                    throw RecordingError.exportFailed
+                }
+            } catch {
+                complete = false
+                Log.write("CAMERA composition failed, preserving screen: \(Self.describe(error))")
+            }
+        }
+        return complete
+    }
 
     /// (phase, statusMessage)
     var onPhaseChange: ((RecordingPhase, String) -> Void)?
@@ -231,6 +273,7 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
         // Only keep segments whose file actually exists and has data — guards
         // against phantom/empty segments (e.g. from a mid-recording re-bind).
         let segs = segments.filter { Self.fileHasData($0) }
+        let quality = params?.quality ?? .high
         phase = .idle
         params = nil
         Log.write("ASSEMBLE segments=\(segments.count) valid=\(segs.count) interrupted=\(interrupted)")
@@ -242,6 +285,7 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
                 : "Nothing was captured, so nothing was saved. Record for at least a second and try again; if it stays empty, check Screen Recording in System Settings ▸ Privacy & Security.")
             onFinished?(nil); cleanupSession(preserveRemaining: true); return
         }
+        let cameraOK = await renderBubbles(segs, quality: quality)
         // Merging writes a full second copy of the footage; if the disk can't fit
         // that, don't risk it — keep the clips (an instant move) so nothing is lost.
         let totalBytes = segs.reduce(Int64(0)) { $0 + Int64(Self.fileSize($1)) }
@@ -274,7 +318,9 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
             segments = []
             onFinished?(finalURL)
             // Name the file in the status so there's clear feedback without a popup.
-            onPhaseChange?(.idle, interrupted
+            onPhaseChange?(.idle, !cameraOK
+                ? "Screen saved. The camera could not be included in every clip. Check playback in Library."
+                : interrupted
                 ? "Saved (recording was interrupted) — \(finalURL.lastPathComponent). Preview it in Library."
                 : "Saved to Downloads — \(finalURL.lastPathComponent). Preview, Save as MP4 or share it in Library.")
             Log.write("SAVE ok — \(segs.count) segment(s) → \(finalURL.lastPathComponent)")
@@ -302,7 +348,7 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
         transitioning = true
         defer { transitioning = false }
         stopDiskMonitor()
-        if stream != nil { await stopCurrentStream() }
+        if currentSegmentURL != nil { await stopCurrentStream() }
         segments = []
         params = nil
         phase = .idle
@@ -323,6 +369,7 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
             if let fileCapture, let sessionDir {
                 segmentCounter += 1
                 let url = sessionDir.appendingPathComponent("segment-\(segmentCounter).mov")
+                prepareBubble(for: url, params: p)
                 try await fileCapture.writeSegment(p, url)
                 currentSegmentURL = url
                 phase = .recording
@@ -345,16 +392,22 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
                 throw RecordingError.noDisplay
             }
 
+            segmentCounter += 1
+            let url = (sessionDir ?? FileManager.default.temporaryDirectory)
+                .appendingPathComponent("segment-\(segmentCounter).mov")
+            currentSegmentURL = url
             let myPID = getpid()
             let myApp = content.applications.first { $0.processID == myPID }
             var exceptions: [SCWindow] = []
-            if p.bubbleEnabled, !p.editable, let num = bubbleWindowNumber,
-               let bubble = content.windows.first(where: { $0.windowID == CGWindowID(num) }) {
-                exceptions.append(bubble)   // baked-in mode keeps the bubble; editable mode = clean screen
-            }
-            let filter: SCContentFilter
             guard let myApp else { throw RecordingError.cannotExcludeOverlays }
-            filter = SCContentFilter(display: display, excludingApplications: [myApp], exceptingWindows: exceptions)
+            prepareBubble(for: url, params: p)
+            // Exclude the preview when the camera has its own track. Presenter
+            // mode and cameras without movie output still use the window path.
+            if currentBubble == nil, p.bubbleEnabled, !p.editable, let num = bubbleWindowNumber,
+               let bubble = content.windows.first(where: { $0.windowID == CGWindowID(num) }) {
+                exceptions.append(bubble)
+            }
+            let filter = SCContentFilter(display: display, excludingApplications: [myApp], exceptingWindows: exceptions)
 
             let config = SCStreamConfiguration()
             let scale = Self.scaleFactor(for: display.displayID)
@@ -388,12 +441,6 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
                 config.microphoneCaptureDeviceID = micID
             }
 
-            segmentCounter += 1
-            let url = (sessionDir ?? FileManager.default.temporaryDirectory)
-                .appendingPathComponent("segment-\(segmentCounter).mov")
-            try? FileManager.default.removeItem(at: url)
-            currentSegmentURL = url
-
             let recConfig = SCRecordingOutputConfiguration()
             recConfig.outputURL = url
             recConfig.outputFileType = .mov
@@ -420,6 +467,8 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
                 options: [.userInitiated, .idleSystemSleepDisabled, .idleDisplaySleepDisabled],
                 reason: "Mango Loom screen recording")   // display sleep stops the stream
 
+            timingStream = stream
+            currentBubble?.screenStart = BubbleTake.now
             try await stream.startCapture()
             self.stream = stream
             self.recordingOutput = recOutput
@@ -434,6 +483,10 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
             Log.write("SEGMENT \(segmentCounter) capture STARTED (separateMic=\(separateMic), micStarted=\(!separateMic || currentMicURL != nil))")
             startFrameWatchdog(for: segmentCounter)
         } catch {
+            timingStream = nil
+            await currentBubble?.stop()
+            currentBubble?.remove()
+            currentBubble = nil
             Log.write("SEGMENT \(segmentCounter) START FAILED: \(Self.describe(error))")
             stream = nil
             recordingOutput = nil
@@ -481,8 +534,7 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
         await finalizeCurrentSegment()
     }
 
-    /// Finalize the in-progress screen segment (and its separate mic file, if any),
-    /// keeping the pair if both have data. Shared by a clean stop and by recovery.
+    /// Finalize the screen, camera and optional microphone together on stop or interruption.
     private func finalizeCurrentSegment() async {
         var micURL: URL?
         if separateMic, let m = currentMicURL {
@@ -491,7 +543,11 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
             await Self.waitUntilFinalized(m)
             micURL = m
         }
-        guard let url = currentSegmentURL else { return }
+        timingStream = nil
+        let take = currentBubble
+        currentBubble = nil
+        await take?.stop()
+        guard let url = currentSegmentURL else { take?.remove(); return }
         currentSegmentURL = nil
         // SCRecordingOutput finalizes the file (moov atom) asynchronously after
         // stopCapture returns — at 4K/HEVC this can take a moment. Wait for the
@@ -499,20 +555,24 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
         if fileCapture == nil { await Self.waitUntilFinalized(url) }
         if replacingLast {
             replacingLast = false
-            guard await Self.validate(url).ok else {
+            guard await Self.validate(url).ok, take == nil || take?.cameraStart != nil else {
+                take?.remove()
                 Log.write("RETAKE invalid replacement, keeping the previous clip")
                 rejectedRetake = true
                 return
             }
             if let last = segments.popLast() {
+                bubbles.removeValue(forKey: last)?.remove()
                 try? FileManager.default.removeItem(at: last)
                 if let mic = micForSegment.removeValue(forKey: last) { try? FileManager.default.removeItem(at: mic) }
             }
         }
         if Self.fileHasData(url) {
             segments.append(url)
+            bubbles[url] = take
             if let m = micURL, Self.fileHasData(m) { micForSegment[url] = m }
         } else {
+            take?.remove()
             Log.write("segment \(url.lastPathComponent) empty/missing after stop — skipped")
             if let m = micURL { try? FileManager.default.removeItem(at: m) }
         }
@@ -702,6 +762,8 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
     }
 
     private func cleanupSession(preserveRemaining: Bool = false) {
+        bubbles.values.forEach { $0.remove() }
+        bubbles.removeAll()
         micRecorder.end()
         separateMic = false
         currentMicURL = nil
@@ -802,7 +864,8 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
     private static func makeSessionDir(in folder: URL) -> URL {
         let base = folder
             .appendingPathComponent(".incoming-\(UUID().uuidString)", isDirectory: true)
-        try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true,
+                                                  attributes: [.posixPermissions: 0o700])
         return base
     }
 
@@ -867,7 +930,15 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
                 remaining += 1
                 continue
             }
-            let segs = files.filter { $0.pathExtension == "mov" && fileHasData($0) }
+            // Never expose uncropped camera intermediates or partial renders as recordings.
+            for file in files where file.pathExtension == "mov" {
+                let name = file.deletingPathExtension().lastPathComponent
+                guard let prefix = [".camera-", ".render-"].first(where: { name.hasPrefix($0) }),
+                      UUID(uuidString: String(name.dropFirst(prefix.count))) != nil,
+                      (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
+                try? fm.removeItem(at: file)
+            }
+            let segs = files.filter { !$0.lastPathComponent.hasPrefix(".") && $0.pathExtension == "mov" && fileHasData($0) }
                 .sorted { $0.lastPathComponent < $1.lastPathComponent }
             var mic: [URL: URL] = [:]
             for seg in segs {
@@ -907,7 +978,16 @@ extension RecordingController: SCStreamOutput {
         guard CMSampleBufferIsValid(sampleBuffer) else { return }
         switch type {
         case .screen:
-            if !sawScreenFrame { sawScreenFrame = true; Log.write("first SCREEN frame") }
+            if !sawScreenFrame, CMSampleBufferGetImageBuffer(sampleBuffer) != nil {
+                sawScreenFrame = true
+                let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds
+                Task { @MainActor in
+                    guard self.timingStream === stream, let take = self.currentBubble,
+                          abs(pts - take.screenStart) < 10 else { return }
+                    take.screenStart = pts
+                }
+                Log.write("first SCREEN frame")
+            }
         case .microphone:
             handleMicBuffer(sampleBuffer)
         default:

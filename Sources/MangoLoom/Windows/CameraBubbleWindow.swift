@@ -136,8 +136,8 @@ final class BubbleContentView: NSView {
 }
 
 /// Borderless, always-on-top, draggable + clickable panel containing the camera
-/// preview. This is the single window ScreenCaptureKit is allowed to capture
-/// from our app, so it appears in the recording.
+/// preview. The standard recorder composites the camera separately so Space
+/// transitions cannot remove the face from the saved recording.
 final class CameraBubbleWindow: NSPanel {
     private let bubbleView: BubbleContentView
 

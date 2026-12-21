@@ -83,9 +83,9 @@ enum RecordingQuality: String, CaseIterable, Identifiable {
     var preferHEVC: Bool { self != .standard }
     var detail: String {
         switch self {
-        case .standard: return "≥4K · 60 fps · H.264 where possible"
-        case .high:     return "≥4K · 60 fps · HEVC — recommended"
-        case .best:     return "≥4K · 60 fps · HEVC — max quality"
+        case .standard: return "Native resolution · 60 fps · H.264 where possible"
+        case .high:     return "Native resolution · 60 fps · HEVC preferred"
+        case .best:     return "Native resolution · 60 fps · HEVC preferred"
         }
     }
 }
@@ -95,11 +95,35 @@ enum RecordingQuality: String, CaseIterable, Identifiable {
 /// through the callback closures, which `AppDelegate` wires up at launch.
 @MainActor
 final class AppModel: ObservableObject {
+    private let defaults: UserDefaults
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        notesText = defaults.string(forKey: "recordingNotes") ?? ""
+        quality = defaults.string(forKey: "recordingQuality").flatMap(RecordingQuality.init) ?? .high
+        let audio = defaults.object(forKey: "captureSystemAudio") as? Bool ?? true
+        systemAudioDefault = audio
+        systemAudioEnabled = audio
+    }
+
+    @Published var isSwitching = false
+    var requestOptions: (() -> Void)?
+
     // Devices
     @Published var cameras: [CaptureDeviceInfo] = []
     @Published var mics: [CaptureDeviceInfo] = []
     @Published var selectedCameraID: String = "" { didSet { onCameraChange?(selectedCameraID) } }
     @Published var selectedMicID: String = ""
+    var manuallyPickedMic = false
+
+    func chooseMicrophone(_ id: String) {
+        manuallyPickedMic = true
+        selectedMicID = id
+    }
+
+    func chooseCamera(_ id: String) {
+        if !id.isEmpty { selectedCameraID = id }
+        bubbleEnabled = !id.isEmpty
+    }
     /// True when macOS camera access is off for the app — so we can explain the
     /// empty camera list (incl. a missing iPhone/Continuity camera) instead of
     /// silently showing "No camera".
@@ -132,10 +156,18 @@ final class AppModel: ObservableObject {
     @Published var meetingMode = false { didSet { onMeetingModeChange?(meetingMode) } }
 
     // Quality
-    @Published var quality: RecordingQuality = .high
+    @Published var quality: RecordingQuality = .high {
+        didSet { defaults.set(quality.rawValue, forKey: "recordingQuality") }
+    }
 
     // Audio
-    @Published var systemAudioEnabled = false
+    @Published var systemAudioEnabled = true
+    @Published var systemAudioDefault = true {
+        didSet {
+            defaults.set(systemAudioDefault, forKey: "captureSystemAudio")
+            if !isActive && !meetingMode { systemAudioEnabled = systemAudioDefault }
+        }
+    }
 
     // Bubble
     @Published var bubbleEnabled = true        { didSet { onBubbleEnabledChange?(bubbleEnabled) } }
@@ -163,7 +195,9 @@ final class AppModel: ObservableObject {
 
     // Notes
     @Published var notesVisible = false        { didSet { onNotesVisibleChange?(notesVisible) } }
-    @Published var notesText = ""
+    @Published var notesText = "" {
+        didSet { defaults.set(notesText, forKey: "recordingNotes") }
+    }
 
     // Recording state
     @Published var phase: RecordingPhase = .idle

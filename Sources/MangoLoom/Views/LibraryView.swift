@@ -18,7 +18,7 @@ struct LibraryView: View {
             .padding(12)
             Divider()
 
-            if model.recordings.isEmpty && model.projects.isEmpty {
+            if model.recordings.isEmpty {
                 VStack(spacing: 8) {
                     Spacer()
                     Image(systemName: "square.and.arrow.down.on.square").font(.system(size: 40)).foregroundStyle(.secondary)
@@ -32,14 +32,7 @@ struct LibraryView: View {
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 8) {
-                        if !model.projects.isEmpty {
-                            sectionHeader("Editable projects")
-                            ForEach(model.projects) { projectRow($0) }
-                        }
-                        if !model.recordings.isEmpty {
-                            sectionHeader("Recordings")
-                            ForEach(model.recordings) { rec in row(rec) }
-                        }
+                        ForEach(model.recordings) { rec in row(rec) }
                     }
                     .padding(12)
                 }
@@ -60,49 +53,6 @@ struct LibraryView: View {
             return true
         } isTargeted: { isDropTarget = $0 }
         .onAppear { model.refresh() }
-    }
-
-    private func sectionHeader(_ title: String) -> some View {
-        Text(title.uppercased())
-            .font(.caption.bold()).foregroundStyle(.secondary)
-            .padding(.top, 4)
-    }
-
-    private func projectRow(_ project: ProjectRef) -> some View {
-        HStack(spacing: 12) {
-            thumbnailImage(project.screenURL)
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 5) {
-                    Image(systemName: "slider.horizontal.below.rectangle").foregroundStyle(.orange)
-                    Text(project.name).fontWeight(.medium).lineLimit(1)
-                }
-                Text(model.dateText(project.date) + " · editable").font(.caption).foregroundStyle(.secondary)
-            }
-            Spacer()
-            HStack(spacing: 2) {
-                Button { model.onEditProject?(project) } label: { Label("Edit", systemImage: "pencil") }
-                    .buttonStyle(.borderedProminent).controlSize(.small).tint(.orange)
-                Button { model.onReveal?(project.folder) } label: { Image(systemName: "folder") }
-                    .buttonStyle(.borderless).help("Reveal in Finder")
-                Button { model.onDeleteProject?(project) } label: { Image(systemName: "trash") }
-                    .buttonStyle(.borderless).help("Delete project")
-            }
-        }
-        .padding(8)
-        .background(RoundedRectangle(cornerRadius: 10).fill(Color(nsColor: .controlBackgroundColor)))
-    }
-
-    private func thumbnailImage(_ url: URL) -> some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 8).fill(Color.black.opacity(0.4))
-            if let img = model.thumbnails[url] {
-                Image(nsImage: img).resizable().aspectRatio(contentMode: .fill)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-            } else {
-                Image(systemName: "film").foregroundStyle(.secondary)
-            }
-        }
-        .frame(width: 104, height: 64)
     }
 
     private func row(_ rec: Recording) -> some View {

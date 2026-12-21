@@ -117,7 +117,10 @@ final class AppFunctionTests: XCTestCase {
         XCTAssertNil(Devices.preferredMic(from: [wireless]))
         XCTAssertEqual(Devices.preferredMic(from: [wireless, usb]), usb)
         XCTAssertEqual(Devices.preferredMic(from: [usb, dji]), dji)
-        let model = AppModel()
+        let suite = "MangoLoomTests.notes.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = AppModel(defaults: defaults)
         var visibility: [Bool] = []
         model.onNotesVisibleChange = { visibility.append($0) }
         model.notesText = "Read **this**"

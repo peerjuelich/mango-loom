@@ -4,29 +4,23 @@ import AppKit
 // MARK: - Navigation
 
 enum AppSection: String, CaseIterable, Identifiable {
-    case record, presenter, library, sharedLinks, transcribe, projects, diagnostics, settings
+    case record, library, sharedLinks, transcribe, settings
     var id: String { rawValue }
     var title: String {
         switch self {
         case .record:      return "Record"
-        case .presenter:   return "Presenter"
         case .library:     return "Library"
         case .sharedLinks: return "Shared Links"
         case .transcribe:  return "Transcribe"
-        case .projects:    return "Projects"
-        case .diagnostics: return "Diagnostics"
         case .settings:    return "Settings"
         }
     }
     var icon: String {
         switch self {
         case .record:      return "record.circle"
-        case .presenter:   return "person.crop.rectangle"
         case .library:     return "play.rectangle.on.rectangle"
         case .sharedLinks: return "link"
         case .transcribe:  return "captions.bubble"
-        case .projects:    return "slider.horizontal.below.rectangle"
-        case .diagnostics: return "doc.text.magnifyingglass"
         case .settings:    return "gearshape"
         }
     }
@@ -92,13 +86,10 @@ struct RootView: View {
     private var detail: some View {
         switch nav.selection ?? .record {
         case .record:     ControlPanelView(model: model, embedded: true)
-        case .presenter:  PresenterPane(model: model)
         case .library:    LibraryPane(library: library, saver: saver, share: share,
                                           openSharingSettings: { nav.selection = .settings })
         case .sharedLinks: SharedLinksPane(share: share, openSharingSettings: { nav.selection = .settings })
         case .transcribe: TranscribePane(model: transcribe)
-        case .projects:   ProjectsPane(library: library)
-        case .diagnostics: DiagnosticsPane(model: model)
         case .settings:   SettingsPane(model: model, library: library, share: share)
         }
     }
@@ -164,6 +155,15 @@ struct LibraryPane: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 8) {
                         if let sel = selected {
+                            if let message = library.meetingStatus[sel.url] {
+                                HStack {
+                                    Text(message).font(.callout).foregroundStyle(.secondary)
+                                    Spacer()
+                                    if let transcript = library.meetingTranscripts[sel.url] {
+                                        Button("Show transcript") { library.onReveal?(transcript) }
+                                    }
+                                }
+                            }
                             RecordingDetailView(recording: sel, library: library, saver: saver, share: share,
                                                 openSharingSettings: openSharingSettings)
                                 .padding(.bottom, 8)
@@ -235,65 +235,10 @@ struct LibraryPane: View {
     }
 }
 
-// MARK: - Projects pane (editable PiP projects)
-
-struct ProjectsPane: View {
-    @ObservedObject var library: LibraryModel
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            SectionHeader(title: "Projects",
-                          subtitle: "“Edit later” recordings — reposition the camera circle, then export")
-
-            if library.projects.isEmpty {
-                VStack(spacing: 8) {
-                    Image(systemName: "slider.horizontal.below.rectangle")
-                        .font(.system(size: 40)).foregroundStyle(.secondary)
-                    Text("No projects yet").font(.headline)
-                    Text("Turn on “Edit later” in Record to create one.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollView {
-                    LazyVStack(spacing: 8) {
-                        ForEach(library.projects) { proj in row(proj) }
-                    }
-                }
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .onAppear { library.refresh() }
-    }
-
-    private func row(_ proj: ProjectRef) -> some View {
-        HStack(spacing: 12) {
-            Thumb(url: proj.screenURL, library: library)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(proj.name).fontWeight(.medium).lineLimit(1)
-                Text(library.dateText(proj.date) + " · editable")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            Spacer()
-            Button { library.onEditProject?(proj) } label: {
-                Label("Edit", systemImage: "pencil")
-            }
-            .buttonStyle(.borderedProminent).tint(.orange)
-            Button { library.onReveal?(proj.folder) } label: { Image(systemName: "folder") }
-                .buttonStyle(.borderless).help("Reveal in Finder")
-            Button { library.onDeleteProject?(proj) } label: { Image(systemName: "trash") }
-                .buttonStyle(.borderless).help("Delete project")
-        }
-        .padding(8)
-        .background(RoundedRectangle(cornerRadius: 10).fill(Color(nsColor: .controlBackgroundColor)))
-    }
-}
-
 // MARK: - Settings pane
 
 struct SettingsPane: View {
+    @State private var reporting = false
     @ObservedObject var model: AppModel
     @ObservedObject var library: LibraryModel
     @ObservedObject var share: ShareCoordinator
@@ -307,9 +252,10 @@ struct SettingsPane: View {
                     Picker("Quality", selection: $model.quality) {
                         ForEach(RecordingQuality.allCases) { Text($0.label).tag($0) }
                     }
-                    .disabled(model.isActive)
+                    .disabled(model.isActive || model.isStarting)
                     Text(model.quality.detail).font(.caption).foregroundStyle(.secondary)
-                    Toggle("Capture system audio by default", isOn: $model.systemAudioEnabled)
+                    Toggle("Capture system audio by default", isOn: $model.systemAudioDefault)
+                        .disabled(model.meetingMode || model.isActive || model.isStarting)
                 }
 
                 group("Library") {
@@ -323,6 +269,15 @@ struct SettingsPane: View {
 
                 group("Sharing") {
                     SharingSettingsSection(share: share)
+                }
+
+                group("Diagnostics") {
+                    HStack {
+                        Text("Save a report for a specific time range.").foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Report") { reporting = true }
+                            .sheet(isPresented: $reporting) { DiagnosticsPane() }
+                    }
                 }
 
                 group("Updates") {

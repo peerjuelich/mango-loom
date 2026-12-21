@@ -63,6 +63,13 @@ final class CameraManager: NSObject {
         }
     }
 
+    /// Wait for asynchronous camera startup before adding the movie output.
+    func waitUntilRunning() async {
+        await withCheckedContinuation { continuation in
+            sessionQueue.async { continuation.resume() }
+        }
+    }
+
     func stop() {
         sessionQueue.async { [session] in
             if session.isRunning { session.stopRunning() }

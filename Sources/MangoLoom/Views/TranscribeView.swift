@@ -94,13 +94,32 @@ final class TranscribeModel: ObservableObject {
         }
     }
 
+    static func meetingTranscriptURL(for movie: URL) -> URL {
+        movie.deletingPathExtension().appendingPathExtension("transcript.txt")
+    }
+
+    static func saveMeetingTranscript(_ transcript: Transcriber.Transcript, for movie: URL,
+                                      corrections: String) throws -> URL {
+        let hours = transcript.words.contains { $0.start >= 3600 }
+        let body = transcript.words.map { cue in
+            let time = stamp(cue.start, hours: hours)
+            let text = corrected(cue.text, with: corrections)
+            return "[\(time)] \(cue.speaker ?? "Audio"): \(text)"
+        }.joined(separator: "\n")
+        let file = RecordingController.unusedURL(meetingTranscriptURL(for: movie))
+        try Data(body.utf8).write(to: file, options: .withoutOverwriting)
+        return file
+    }
+
     /// Second-by-second: every second in which something is said gets its own
     /// line with the words that start in it. Silent seconds are skipped.
     static func secondLines(from words: [Transcriber.Segment]) -> [(start: Double, text: String)] {
         var out: [(start: Double, text: String)] = []
         for word in words {
             let second = Double(max(0, Int(word.start)))
-            if let last = out.last, last.start == second {
+            if let speaker = word.speaker {
+                out.append((second, speaker + ": " + word.text))
+            } else if let last = out.last, last.start == second {
                 out[out.count - 1].text += " " + word.text
             } else {
                 out.append((second, word.text))

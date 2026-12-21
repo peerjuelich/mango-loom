@@ -57,10 +57,10 @@ enum SyntheticRecording {
     }
 
     /// Speech rendered by `say`, encoded to AAC (what a real mic track is).
-    static func makeSpeechAAC(in dir: URL) throws -> URL {
+    static func makeSpeechAAC(in dir: URL, text: String = speech) throws -> URL {
         let aiff = dir.appendingPathComponent("speech-\(UUID().uuidString).aiff")
         let m4a = dir.appendingPathComponent("speech-\(UUID().uuidString).m4a")
-        try run("/usr/bin/say", ["-o", aiff.path, speech])
+        try run("/usr/bin/say", ["-o", aiff.path, text])
         try run("/usr/bin/afconvert", ["-f", "m4af", "-d", "aac@48000", aiff.path, m4a.path])
         return m4a
     }

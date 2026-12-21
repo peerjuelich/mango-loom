@@ -10,13 +10,11 @@ BUNDLE_ID="com.mangoloom.recorder"
 # shellcheck disable=SC1091
 source ./version.env
 # Optional private settings for your own builds (gitignored), e.g.
-#   MANGO_DIAG_URL="https://…"        enables "Send log" in Diagnostics
 #   MANGO_SIGN_IDENTITY="<SHA-1>"     codesign with this identity ("-" = ad-hoc)
 if [ -f ./local.env ]; then
     # shellcheck disable=SC1091
     source ./local.env
 fi
-MANGO_DIAG_URL="${MANGO_DIAG_URL:-}"
 MANGO_SIGN_IDENTITY="${MANGO_SIGN_IDENTITY:-}"
 VERSION="${MARKETING_VERSION}"
 BUILD="${BUILD_NUMBER}"
@@ -65,10 +63,6 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
-if [ -n "$MANGO_DIAG_URL" ]; then
-    plutil -insert MLDiagnosticsUploadURL -string "$MANGO_DIAG_URL" "$APP/Contents/Info.plist"
-fi
-
 # Signing strategy:
 #  • "Developer ID Application" → hardened runtime + secure timestamp + entitlements,
 #    so the app can be notarized and opens cleanly on any Mac (no Gatekeeper block).

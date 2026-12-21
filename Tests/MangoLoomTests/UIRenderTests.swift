@@ -120,10 +120,13 @@ final class UIRenderTests: XCTestCase {
         transcript.phase = .done
         try await render(TranscribePane(model: transcript).frame(width: 560, height: 480), "8-transcript", dir)
         let m = AppModel()
-        m.presenterScript = "Welcome to this demonstration."
         m.cameras = [.init(id: "demo", name: "Test camera")]
         m.selectedCameraID = "demo"
-        try await render(PresenterPane(model: m).frame(width: 620, height: 640), "9-presenter", dir)
+        try await render(ControlPanelView(model: m, embedded: true).frame(width: 560, height: 480), "9-record", dir)
+        m.meetingMode = true
+        try await render(ControlPanelView(model: m, embedded: true).frame(width: 560, height: 480), "12-meeting", dir)
+        try await render(DiagnosticsPane(), "13-report", dir)
+        m.meetingMode = false
         m.phase = .paused
         m.clipCount = 2
         m.elapsed = 125

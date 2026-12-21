@@ -16,7 +16,12 @@ import Speech
 /// returned in-memory.
 @MainActor
 final class Transcriber {
-    struct Segment { let start: Double; let duration: Double; let text: String }
+    struct Segment {
+        let start: Double
+        let duration: Double
+        let text: String
+        var speaker: String? = nil
+    }
     /// The finished transcription, returned in-memory — nothing is written to
     /// disk unless the caller chooses to save it. `words` are timed against the
     /// source, for timestamped output.
@@ -71,6 +76,60 @@ final class Transcriber {
                 "Your disk is full (\(String(format: "%.1f", Double(free) / 1_000_000_000)) GB free) — "
                 + "free up some space, then try again.")
         }
+        let asset = AVURLAsset(url: mediaURL)
+        let tracks = try await asset.loadTracks(withMediaType: .audio)
+        if tracks.count > 1 {
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("MangoAudio-\(UUID())")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
+                                                     attributes: [.posixPermissions: 0o700])
+            defer { try? FileManager.default.removeItem(at: folder) }
+            if tracks.count == 2, try await RecordingAssembler.isMeeting(asset) {
+                var lines: [Segment] = []
+                for (index, track) in tracks.enumerated() {
+                    try Task.checkCancellation()
+                    let speaker = index == 0 ? "Call" : "You"
+                    status("Transcribing \(speaker)…")
+                    let input = AVMutableComposition()
+                    let range = try await track.load(.timeRange)
+                    guard let part = input.addMutableTrack(withMediaType: .audio, preferredTrackID: 1) else {
+                        throw TranscribeError.noAudioTrack
+                    }
+                    try part.insertTimeRange(range, of: track, at: .zero)
+                    let url = folder.appendingPathComponent("\(index).m4a")
+                    try await Self.exportAudio(from: input, range: CMTimeRange(start: .zero, duration: range.duration), to: url)
+                    let result = try await recognizeFile(url, locale: locale, vocabulary: vocabulary,
+                        progress: { progress((Double(index) + $0) / 2) },
+                        status: { status($0.isEmpty ? "Transcribing \(speaker)…" : $0) })
+                    let start = range.start.seconds
+                    var cues = Self.wordCues(result.words)
+                    if cues.isEmpty && !result.text.isEmpty { cues = [(0, range.duration.seconds, result.text)] }
+                    for cue in cues {
+                        lines.append(Segment(start: start + cue.start, duration: cue.end - cue.start,
+                                             text: cue.text, speaker: speaker))
+                    }
+                }
+                return Self.meetingTranscript(lines)
+            }
+            // Other multi-track recordings can contain system and microphone
+            // sound in unknown order. Include both without guessing speakers.
+            let mix = folder.appendingPathComponent("mix.m4a")
+            try await MP4Exporter.mixAudio(asset: asset, tracks: tracks, to: mix)
+            return try await recognizeFile(mix, locale: locale, vocabulary: vocabulary, progress: progress, status: status)
+        }
+        return try await recognizeFile(mediaURL, locale: locale, vocabulary: vocabulary, progress: progress, status: status)
+    }
+
+    static func meetingTranscript(_ segments: [Segment]) -> Transcript {
+        let lines = segments.sorted { $0.start < $1.start }
+        let cues = lines.map { segment in
+            (start: segment.start, end: segment.start + segment.duration,
+             text: (segment.speaker.map { $0 + ": " } ?? "") + segment.text)
+        }
+        return Transcript(text: cues.map(\.text).joined(separator: "\n"), words: lines, srt: srt(cues: cues))
+    }
+
+    private func recognizeFile(_ mediaURL: URL, locale: Locale, vocabulary: [String],
+                               progress: @escaping (Double) -> Void, status: @escaping (String) -> Void) async throws -> Transcript {
         if #available(macOS 26, *) {
             return try await transcribeModern(mediaURL, locale: locale, vocabulary: vocabulary,
                                               progress: progress, status: status)
@@ -399,8 +458,12 @@ final class Transcriber {
     /// copies the existing AAC frames, so try it first and only fall back to a
     /// re-encode for the rare source the container can't hold as-is.
     private static func exportAudio(from videoURL: URL, range: CMTimeRange, to url: URL) async throws {
+        try await exportAudio(from: AVURLAsset(url: videoURL), range: range, to: url)
+    }
+
+    private static func exportAudio(from asset: AVAsset, range: CMTimeRange, to url: URL) async throws {
         try? FileManager.default.removeItem(at: url)
-        let asset = AVURLAsset(url: videoURL)
+        try Task.checkCancellation()
         let preset = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetPassthrough) != nil
             ? AVAssetExportPresetPassthrough : AVAssetExportPresetAppleM4A
         guard let export = AVAssetExportSession(asset: asset, presetName: preset) else {

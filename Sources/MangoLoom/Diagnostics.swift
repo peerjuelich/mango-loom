@@ -7,7 +7,7 @@ import CoreWLAN
 /// free disk, camera/mic device + permission, Wi-Fi/Bluetooth power, screen
 /// layout, and what app + fullscreen/Space state was in front. Logged at the
 /// moments recording conditions actually matter (arming, hitting record,
-/// opening the area selector) so a "Send log" export carries the full picture
+/// opening the area selector) so the local incident report has context
 /// without needing a live repro.
 enum Diagnostics {
     static func snapshot(_ context: String) {

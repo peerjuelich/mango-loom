@@ -261,7 +261,7 @@ enum MP4Exporter {
         return comp
     }
 
-    private static func mixAudio(asset: AVAsset, tracks: [AVAssetTrack], to url: URL) async throws {
+    static func mixAudio(asset: AVAsset, tracks: [AVAssetTrack], to url: URL) async throws {
         try? FileManager.default.removeItem(at: url)
         let reader = try AVAssetReader(asset: asset)
         let output = AVAssetReaderAudioMixOutput(audioTracks: tracks, audioSettings: [

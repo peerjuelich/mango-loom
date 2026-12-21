@@ -16,25 +16,49 @@ copies a link that anyone can watch in a browser.
 > Mango Loom is an independent project. It is not affiliated with or endorsed by
 > Loom, Inc. or Atlassian.
 
-## What it does today
+## Recording
 
-- **Record**: full screen or a selected area, microphone, optional system audio,
-  and an optional camera bubble that is part of the video. Pause, retake the last
-  clip, then finish into one file.
-- **Notes / presenter overlay**: notes on your screen that never appear in the
-  recording.
-- **Library**: recordings are saved to `~/Downloads` as `Mango Loom ….mov`. Select
-  one to preview it in the app with scrubbing.
-- **Save as MP4**: makes an H.264/AAC `.mp4` that plays anywhere. The original
-  `.mov` is not changed. This is entirely local.
-- **Transcribe**: on-device speech recognition (Apple Speech framework), with SRT
-  and text export. Audio is not sent to a server by Mango Loom.
-- **Share link** (optional, needs a share server): uploads a web copy (H.264, up to
-  1080p, 30 fps) and copies the link. Anyone with the link can watch it until it
-  expires or you revoke it. The **Shared Links** pane lists your links and lets
-  you revoke them. See [docs/SHARING.md](docs/SHARING.md).
-- **Edit later**: records the camera separately so you can move the bubble
-  afterwards.
+Choose **Start recording** for the full screen at High quality. Use the two
+menus to choose a different area or quality. Mango Loom remembers the quality.
+System audio is on by default. You can change the default in **Settings**.
+
+Drag the medium circular camera bubble where you want it. Open **•••** to
+change the camera, microphone, area, system audio, size, shape or mirroring.
+Changing devices or area briefly pauses capture. Press Esc to cancel an area
+selection. Quality stays fixed for the take. With the camera off, the controls
+stay near the top right of the main display.
+
+**Show notes** opens a private panel under the webcam at the top center of the
+main display. Your script stays on this Mac when you hide the panel or quit.
+Use **Edit** to change or clear it.
+
+### Meeting mode
+
+Select **Meeting** and click **Record meeting** when your call starts. Click
+**Stop & save** at the end. This works independently of the meeting app and
+records your screen without a camera bubble. Let participants know before
+recording. Use headphones to reduce echo and mute unrelated apps.
+
+The original movie keeps two audio tracks. **You** comes from your microphone.
+**Call** includes everything playing on your Mac, including other apps and
+notifications. Everyone on the far end shares that label. Both tracks can
+contain speech at the same time.
+
+After saving, Mango Loom transcribes each track on your Mac using the language,
+vocabulary and corrections in **Transcribe**. Check progress in **Library**.
+A timestamped `.transcript.txt` file appears beside the movie in Downloads.
+To change the language and try again, transcribe the original movie.
+MP4 and shared copies combine both tracks for playback.
+
+### Library and sharing
+
+- **Library** previews recordings saved in `~/Downloads` as `Mango Loom ….mov`.
+  Pause, retake a clip or continue recording before saving one file.
+- **Save as MP4** creates a local H.264/AAC copy and preserves the original.
+- **Transcribe** uses on-device Apple speech recognition with SRT and text export.
+- **Create Share Link** uploads a web copy (H.264, up to 1080p, 30 fps) to
+  your configured server. Anyone with the link can watch until it expires or
+  you revoke it in **Shared Links**. See [docs/SHARING.md](docs/SHARING.md).
 
 ### Local vs. hosted
 
@@ -56,20 +80,19 @@ separately so the face stays in the video during full-screen transitions. It
 combines the tracks when you finish. Allow extra disk space and time for this
 step. The temporary camera file contains the uncropped camera view and is
 removed after processing. If the camera cannot be combined, the screen
-recording is still saved. Edit later projects retain both tracks.
+recording is still saved.
 
 If a save fails, Mango Loom keeps unsaved clips in hidden staging folders
 under `~/Movies/Mango Loom/`. Restore access to Downloads, free up space if
 needed and reopen the app to retry recovery.
 
-**Diagnostics**: the Diagnostics pane shows the app's event log, which you can
-save or copy. Builds from source have no "Send log" upload. It only appears in
-builds configured with a diagnostics endpoint (`MANGO_DIAG_URL`), and only sends
-when you click it.
+In **Settings → Report**, choose the first and last minutes of the incident.
+Mango Loom saves matching log entries in Downloads. Review the report for
+filenames and device names before sharing it. Nothing is uploaded.
 
-**Updates**: the built-in updater checks the official release feed (GitHub) and
-installs an update only if it is signed by the official developer. See
-[docs/MAINTAINERS.md](docs/MAINTAINERS.md).
+The built-in updater checks the official GitHub release feed and installs
+an update only if it is signed by the official developer.
+See [docs/MAINTAINERS.md](docs/MAINTAINERS.md).
 
 ## Requirements
 
@@ -97,8 +120,8 @@ On first use macOS asks for **Screen Recording**, **Microphone** and **Camera**.
 Screen Recording is enabled in System Settings ▸ Privacy & Security ▸ Screen
 Recording, and you have to quit and reopen the app afterwards. If a permission is
 off, the Record pane says so and has a button that opens the right settings page.
-Without microphone access, recordings are made without your voice and the app
-warns you.
+Screen recordings can continue without your voice if microphone access is off.
+Meeting mode requires microphone access.
 
 ## Tests
 

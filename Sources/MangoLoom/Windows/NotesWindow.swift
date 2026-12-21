@@ -19,20 +19,33 @@ final class NotesWindow: NSPanel {
         level = .screenSaver
         hidesOnDeactivate = false
         isMovableByWindowBackground = true
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        collectionBehavior = .recordingOverlay
         isReleasedWhenClosed = false
 
         let hosting = NSHostingView(rootView: NotesView(model: model))
         contentView = hosting
 
-        // Default placement: upper-right, away from a bottom-corner bubble.
-        if let screen = NSScreen.main {
+        self.model = model
+        delegate = self
+    }
+
+    private weak var model: AppModel?
+
+    func showBelowCamera() {
+        if let screen = NSScreen.screens.first(where: { $0.displayID == CGMainDisplayID() }) ?? NSScreen.main {
             let v = screen.visibleFrame
-            setFrameTopLeftPoint(NSPoint(x: v.maxX - 360 - 28, y: v.maxY - 28))
+            setFrameTopLeftPoint(NSPoint(x: v.midX - frame.width / 2, y: v.maxY - 6))
         }
+        orderFrontRegardless()
     }
 
     override var canBecomeKey: Bool { true }
+}
+
+extension NotesWindow: NSWindowDelegate {
+    func windowWillClose(_ notification: Notification) {
+        model?.notesVisible = false
+    }
 }
 
 private struct NotesView: View {

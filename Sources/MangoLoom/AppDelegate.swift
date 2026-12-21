@@ -15,16 +15,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var bubbleWindow: CameraBubbleWindow!
     private var bubbleControls: BubbleControlsWindow!
     private var bubbleMenu: BubbleMenuWindow!
-    private var presenterCamera: PresenterCameraWindow!
-    private var teleprompter: TeleprompterWindow!
-    private var presenterControls: PresenterControlsWindow!
-    private var presenterSession = false     // a full-screen presenter recording is active
     private var notesWindow: NotesWindow!
     private var regionIndicator: RegionIndicatorWindow!
     private var savedPanel: SavedPanel!
     private let transcriber = Transcriber()
     private var transcriptPanel: TranscriptPanel?
     private var transcriptionTask: Task<Void, Never>?
+    private var meetingQueue: Task<Void, Never>?
+    private var pendingTranscripts = 0
     private var mainWindow: MainWindow?
     private let nav = NavModel()
     private let transcribeModel = TranscribeModel()
@@ -190,7 +188,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let self else { return false }
             return self.recorder.canStart && !self.model.isStarting && !self.model.isSaving &&
                 !self.share.hasActiveUploads && !self.mp4Saver.isExporting &&
-                self.transcribeModel.phase != .running && !self.exportingEdit
+                self.transcribeModel.phase != .running && !self.exportingEdit && self.pendingTranscripts == 0
         }
         updater.onUpdateAvailable = { [weak self] info, userInitiated in
             guard userInitiated || NSApp.isActive else { return }
@@ -315,6 +313,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// when several wired mics are connected — so plugging one in is enough;
     /// no trip to the picker. Bluetooth/wireless mics are never auto-picked.
     private func autoSelectMic() {
+        if model.manuallyPickedMic, model.selectedMicID.isEmpty || model.mics.contains(where: { $0.id == model.selectedMicID }) { return }
         if let preferred = Devices.preferredMic(from: model.mics), model.selectedMicID != preferred.id {
             model.selectedMicID = preferred.id
             Log.write("MIC auto-connected — \(preferred.name)")
@@ -334,15 +333,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             // The didSet on selectedCameraID re-selects and updates the placeholder.
             model.selectedCameraID = model.cameras.first?.id ?? ""
         }
-        if model.phase == .idle { autoSelectMic() }
+        if model.phase == .idle && !model.isStarting { autoSelectMic() }
 
         guard model.phase != .idle, !recordingMicID.isEmpty else { return }
         let present = model.mics.contains { $0.id == recordingMicID }
 
         // With the mic captured separately it's pinned to its device and immune
         // to other devices coming/going — only flag a warning if OUR mic dropped.
-        if recorder.usesSeparateMic {
-            return   // mic is pinned to its own device; other devices coming/going don't matter
+        if recorder.usesSeparateMic, !present {
+            changeSource { [weak self] in self?.model.selectedMicID = "" }
+            return
         }
 
         // In-stream mic (system-audio recordings): ScreenCaptureKit binds the mic
@@ -358,7 +358,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard recorder.isSaving, !editableSession else { return .terminateNow }
+        guard (recorder.isSaving && !editableSession) || pendingTranscripts > 0 else { return .terminateNow }
         quitAfterSave = true
         return .terminateLater
     }
@@ -398,19 +398,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             onRetake: { [weak self] in self?.retakeRecording() },
             onStop: { [weak self] in self?.finishRecording() })
         bubbleMenu = BubbleMenuWindow()
-
-        // Presenter mode: full-screen camera + hidden teleprompter + control bar.
-        presenterCamera = PresenterCameraWindow(session: camera.session)
-        teleprompter = TeleprompterWindow()
-        teleprompter.onFinished = { [weak self] in
-            self?.model.teleprompterRunning = false
-            self?.presenterControls.setRunning(false)
-        }
-        presenterControls = PresenterControlsWindow(
-            onPlay:    { [weak self] in self?.teleprompterPlayPause() },
-            onRestart: { [weak self] in self?.teleprompter.restart() },
-            onSwap:    { [weak self] in self?.togglePresenterView() },
-            onStop:    { [weak self] in self?.finishRecording() })
 
         // Notes
         notesWindow = NotesWindow(model: model)
@@ -475,10 +462,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if shouldShowBubble {
             let bf = bubbleWindow.frame
             let cs = bubbleControls.pillSize
-            bubbleControls.setFrame(
-                NSRect(x: bf.midX - cs.width / 2, y: bf.minY + 18,
-                       width: cs.width, height: cs.height),
-                display: true)
+            var pill = NSRect(x: bf.midX - cs.width / 2, y: bf.minY + 18, width: cs.width, height: cs.height)
+            if let visible = bubbleWindow.screen?.visibleFrame {
+                pill.origin.x = min(max(pill.minX, visible.minX), visible.maxX - cs.width)
+                pill.origin.y = min(max(pill.minY, visible.minY), visible.maxY - cs.height)
+            }
+            bubbleControls.setFrame(pill, display: true)
+            setPillShown(true)
+        } else if model.isActive && areaSelector == nil && !hiddenToDock {
+            if let visible = NSScreen.screens.first(where: { $0.displayID == CGMainDisplayID() })?.visibleFrame {
+                let size = bubbleControls.pillSize
+                bubbleControls.setFrame(NSRect(x: visible.maxX - size.width - 20, y: visible.maxY - size.height - 14,
+                                               width: size.width, height: size.height), display: true)
+            }
             setPillShown(true)
         } else {
             setPillShown(false)
@@ -486,13 +482,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private var shouldShowBubble: Bool {
-        model.wantsCameraBubble && !presenterSession && !hiddenToDock && areaSelector == nil
+        model.wantsCameraBubble && !model.selectedCameraID.isEmpty && !model.cameraAccessDenied && !hiddenToDock && areaSelector == nil
     }
 
     // Keep the exact window admitted by ScreenCaptureKit and the user's drag position.
     // AppKit can finish rearranging windows after the workspace notification.
     @objc private func workspaceChanged(_ notification: Notification) {
         spaceRefresh?.cancel()
+        if model.isActive, !shouldShowBubble, !NSApp.isHidden { layoutBubbleAttachments() }
         guard shouldShowBubble, bubbleShown else { return }
         restoreBubbleInSpace()
         spaceRefresh = Task { @MainActor [weak self] in
@@ -537,7 +534,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             regionIndicator?.orderOut(nil)
         } else {
             applyBubbleVisibilityAndLayout()                  // bubble + toggle + popup
-            if model.notesVisible { notesWindow?.orderFront(nil) }
+            if model.notesVisible { notesWindow?.showBelowCamera() }
             updateRegionIndicator()
         }
     }
@@ -587,7 +584,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc private func toggleRecordingFromMenu() {
         switch model.phase {
-        case .idle:      if model.armed { beginRecording() } else { armRecording() }
+        case .idle:      beginRecording()
         case .recording: pauseRecording()
         case .paused:    resumeRecording()
         }
@@ -621,13 +618,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         model.onMirrorChange = { [weak self] on in
             self?.camera.setMirror(on)
             self?.recordBubbleLayout()
-            self?.presenterCamera?.setMirror(on)   // both preview layers, live
         }
         model.onBubbleEnabledChange = { [weak self] _ in self?.applyBubbleVisibilityAndLayout() }
         model.onBubbleLayoutChange = { [weak self] in self?.refreshBubbleSizeShape() }
         model.onNotesVisibleChange = { [weak self] visible in
             guard let self else { return }
-            if visible { self.notesWindow.orderFront(nil) } else { self.notesWindow.orderOut(nil) }
+            if visible { self.notesWindow.showBelowCamera() } else { self.notesWindow.orderOut(nil) }
         }
         model.onCaptureModeChange = { [weak self] mode in
             guard let self else { return }
@@ -662,15 +658,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         model.requestRetake = { [weak self] in self?.retakeRecording() }
         model.requestFinish = { [weak self] in self?.finishRecording() }
         model.requestDiscardAll = { [weak self] in self?.discardAllRecording() }
-        model.requestStartPresenter = { [weak self] in self?.beginPresenterRecording() }
-        model.requestTogglePresenterView = { [weak self] in self?.togglePresenterView() }
-        model.requestTeleprompterPlayPause = { [weak self] in self?.teleprompterPlayPause() }
-        model.requestTeleprompterRestart = { [weak self] in self?.teleprompter.restart() }
-        model.onTeleprompterSettingChange = { [weak self] in
-            guard let self else { return }
-            teleprompter.setFontSize(CGFloat(model.teleprompterFontSize))
-            teleprompter.setSpeed(model.teleprompterSpeed)
-        }
+        model.requestOptions = { [weak self] in self?.showBubbleMenu() }
         model.revealLastRecording = { [weak self] in
             if let url = self?.model.lastRecordingURL {
                 NSWorkspace.shared.activateFileViewerSelecting([url])
@@ -678,7 +666,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         recorder.startBubble = { [weak self] url, params in
-            guard let self, !self.presenterSession, !self.editableSession,
+            guard let self, !self.editableSession,
                   self.model.bubbleEnabled, !self.model.selectedCameraID.isEmpty else { return nil }
             let display = NSScreen.screens.first { $0.displayID == CGMainDisplayID() }
             let frame = params.region.map { self.globalRect(for: $0) } ?? display?.frame
@@ -695,7 +683,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         recorder.onSavingChanged = { [weak self] saving in
             guard let self, !self.finishingEdit else { return }
             self.model.isSaving = saving
-            if !saving, self.quitAfterSave {
+            if !saving, self.quitAfterSave, self.pendingTranscripts == 0 {
                 self.quitAfterSave = false
                 NSApp.reply(toApplicationShouldTerminate: true)
             }
@@ -703,24 +691,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         recorder.onPhaseChange = { [weak self] phase, message in
             guard let self else { return }
             let previous = self.model.phase
-            Log.write("UI phase \(previous) → \(phase) — \(message) [presenter=\(self.presenterSession)]")
+            Log.write("UI phase \(previous) → \(phase) — \(message)")
             if phase == .idle, self.model.isStarting, self.editableSession {
                 self.finishEditable(screen: nil)
             }
             self.model.phase = phase
             self.model.isStarting = false
-            if phase == .idle { self.model.captureStalled = false }
+            if phase == .idle {
+                self.bubbleMenu.dismiss()
+                self.model.captureStalled = false
+                if previous != .idle && !self.model.meetingMode {
+                    self.model.systemAudioEnabled = self.model.systemAudioDefault
+                }
+            }
             self.model.statusMessage = message
             self.updateStatusItem(phase: phase)
             self.regionIndicator.setRecording(phase != .idle)
             self.updateElapsedTracking(previous: previous, new: phase)
             self.model.clipCount = self.recorder.clipCount
-            if self.presenterSession {
-                if phase == .idle { self.endPresenterUI() }   // finished → tear down full-screen UI
-            } else {
-                self.bubbleWindow.setRecording(phase != .idle)   // red for the whole session (incl. paused)
-                self.applyBubbleVisibilityAndLayout()   // face appears while recording, hides when idle
-            }
+            self.bubbleWindow.setRecording(phase != .idle)
+            self.applyBubbleVisibilityAndLayout()
         }
         recorder.onFinished = { [weak self] url in
             guard let self else { return }
@@ -733,6 +723,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             } else if let url {
                 self.library.selectedURL = url
                 self.nav.selection = .library
+                if self.model.meetingMode { self.documentMeeting(url) }
             }
             Log.write("onFinished url=\(url?.lastPathComponent ?? "nil") editable=\(self.editableSession) — saved to Library, no popup")
             // No end-of-recording popup: the saved recording simply appears in the
@@ -773,11 +764,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         library.onTranscribe = { [weak self] url in self?.transcribe(url) }
         library.onImportPicker = { [weak self] in self?.importMediaAndTranscribe() }
         library.onDelete = { [weak self] url in self?.deleteRecording(url) }
-        library.onEditProject = { [weak self] ref in self?.openEditor(project: ref) }
-        library.onDeleteProject = { [weak self] ref in
-            Projects.delete(ref)
-            self?.library.refresh()
-        }
         library.refresh()
     }
 
@@ -863,6 +849,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         mainWindow?.present()
     }
 
+    /// Background meeting jobs leave the user's open Transcribe pane alone.
+    private func documentMeeting(_ url: URL) {
+        let previous = meetingQueue
+        let locale = transcribeModel.selectedLocale
+        let vocabulary = TranscribeModel.parsedVocabulary(transcribeModel.vocabulary)
+        let corrections = transcribeModel.corrections
+        library.meetingStatus[url] = "Preparing meeting transcript…"
+        pendingTranscripts += 1
+        meetingQueue = Task { [weak self] in
+            await previous?.value
+            guard let self else { return }
+            defer {
+                pendingTranscripts -= 1
+                if pendingTranscripts == 0 {
+                    meetingQueue = nil
+                    if quitAfterSave && !recorder.isSaving {
+                        quitAfterSave = false
+                        NSApp.reply(toApplicationShouldTerminate: true)
+                    }
+                }
+            }
+            do {
+                guard try await RecordingAssembler.isMeeting(AVURLAsset(url: url)) else {
+                    library.meetingStatus[url] = "The two audio sources could not be combined. Check the saved clips in Downloads."
+                    return
+                }
+                let result = try await Transcriber().transcribe(url, locale: locale, vocabulary: vocabulary,
+                    progress: { [weak self] value in
+                        self?.library.meetingStatus[url] = "Transcribing meeting… \(Int(value * 100))%"
+                    })
+                guard !result.words.isEmpty else {
+                    library.meetingStatus[url] = "No speech detected. Check the language in Transcribe."
+                    return
+                }
+                let file = try TranscribeModel.saveMeetingTranscript(result, for: url, corrections: corrections)
+                library.meetingTranscripts[url] = file
+                library.meetingStatus[url] = "Meeting transcript saved in Downloads."
+            } catch {
+                library.meetingStatus[url] = "Recording saved. Transcript failed. \(FriendlyError.describe(error))"
+            }
+        }
+    }
+
     private func transcribe(_ url: URL) {
         let saved = UserDefaults.standard.string(forKey: "transcribeLocaleID")
         transcribe(url, locale: Locale(identifier: saved ?? Locale.current.identifier))
@@ -943,7 +972,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if model.selectedCameraID.isEmpty, let first = model.cameras.first {
             model.selectedCameraID = first.id  // triggers camera.selectCamera via didSet
         }
-        autoSelectMic()
+        if !model.isActive && !model.isStarting { autoSelectMic() }
         camera.setMirror(model.mirrorCamera)
         if model.selectedCameraID.isEmpty {
             bubbleWindow?.setCameraActive(false)   // show the "No camera" placeholder
@@ -964,11 +993,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func applyBubbleVisibilityAndLayout() {
         guard let bubbleWindow else { return }
-        if presenterSession {   // presenter mode drives its own full-screen windows
-            bubbleWindow.orderOut(nil)
-            bubbleControls?.orderOut(nil)
-            return
-        }
         // The camera face appears while positioning (armed) and during a recording,
         // never just sitting on screen. It must be visible before the capture filter
         // is built so it's baked in. Snap to the chosen corner only on the FIRST
@@ -1007,53 +1031,122 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func refreshBubbleSizeShape() {
         guard let bubbleWindow, bubbleShown else { return }
         bubbleWindow.resize(size: model.bubbleSize, shape: model.bubbleShape)
+        fitBubbleToArea()
         layoutBubbleAttachments()
     }
 
-    /// The camera's options menu — opened by the ⋯ button on the bubble.
-    private func showBubbleMenu() {
-        Log.write("BUBBLE menu opened (click registered)")
-        var items: [BubbleMenuItem] = []
-        items.append(BubbleMenuItem(title: "Mirror me", checked: model.mirrorCamera,
-                                    action: { [weak self] in self?.model.mirrorCamera.toggle() }))
-        let cams: [(String, String)] = [("No camera", "")] + model.cameras.map { ($0.name, $0.id) }
-        items.append(BubbleMenuItem(title: "Camera", children: cams.map { pair in
-            BubbleMenuItem(title: pair.0, checked: pair.1 == model.selectedCameraID,
-                           action: { [weak self] in self?.model.selectedCameraID = pair.1 })
-        }))
-        items.append(BubbleMenuItem(title: "Size", children: BubbleSize.allCases.map { s in
-            BubbleMenuItem(title: s.label, checked: s == model.bubbleSize,
-                           action: { [weak self] in self?.model.bubbleSize = s })
-        }))
-        items.append(BubbleMenuItem(title: "Shape", children: BubbleShape.allCases.map { sh in
-            BubbleMenuItem(title: sh.label, checked: sh == model.bubbleShape,
-                           action: { [weak self] in self?.model.bubbleShape = sh })
-        }))
-        items.append(.separator)
-        items.append(BubbleMenuItem(title: "Recording Area", children: [
-            BubbleMenuItem(title: "Full Screen", checked: model.captureMode == .fullScreen,
-                           action: { [weak self] in self?.model.captureMode = .fullScreen }),
-            BubbleMenuItem(title: "Select Area…", checked: model.captureMode == .area,
-                           action: { [weak self] in self?.model.captureMode = .area; self?.presentAreaSelector() }),
-        ]))
-        items.append(BubbleMenuItem(title: "Show Notes Overlay", checked: model.notesVisible,
-                                    action: { [weak self] in self?.model.notesVisible.toggle() }))
-        items.append(BubbleMenuItem(title: "Capture System Audio", checked: model.systemAudioEnabled,
-                                    action: { [weak self] in self?.model.systemAudioEnabled.toggle() }))
-        items.append(.separator)
-        if model.armed {
-            items.append(BubbleMenuItem(title: "Cancel", action: { [weak self] in self?.cancelArm() }))
-        } else if model.phase != .idle {
-            items.append(BubbleMenuItem(title: "Finish & Save", action: { [weak self] in self?.finishRecording() }))
+    // Stop the current segment before rebinding a camera or changing the screen crop.
+    private func changeSource(_ change: @escaping () -> Void) {
+        guard !model.isSwitching, !model.isStarting, !model.isSaving else { return }
+        guard model.isActive else { change(); return }
+        model.isSwitching = true
+        Task {
+            defer { model.isSwitching = false }
+            let running = model.isRecording
+            if running { await recorder.pause() }
+            guard model.phase == .paused else { return }
+            change()
+            await applySources(resume: running)
         }
+    }
+
+    private func applySources(resume: Bool) async {
+        guard model.phase == .paused else { return }
+        recordingMicID = model.selectedMicID
+        pendingMicRebind = false
+        applyBubbleVisibilityAndLayout()
+        fitBubbleToArea()
+        if shouldShowBubble { await camera.waitUntilRunning() }
+        recorder.updateSources(currentParams())
+        if resume { await recorder.resume() }
+    }
+
+    private func fitBubbleToArea() {
+        guard shouldShowBubble else { return }
+        let display = NSScreen.screens.first { $0.displayID == CGMainDisplayID() }
+        guard let rect = model.captureRegion.flatMap({ globalRect(for: $0) }) ?? display?.visibleFrame else { return }
+        let frame = bubbleWindow.frame
+        let d = min(model.bubbleSize.diameter, rect.width, rect.height)
+        let x = min(max(frame.minX, rect.minX), rect.maxX - d)
+        let y = min(max(frame.minY, rect.minY), rect.maxY - d)
+        bubbleWindow.setFrame(NSRect(x: x, y: y, width: d, height: d), display: true)
+        layoutBubbleAttachments()
+        recordBubbleLayout()
+    }
+
+    private func showBubbleMenu() {
+        guard !model.isStarting, !model.isSaving, !model.isSwitching else { return }
+        var items: [BubbleMenuItem] = []
+        if !model.meetingMode {
+            let cameras = [CaptureDeviceInfo(id: "", name: "No camera")] + model.cameras
+            items.append(BubbleMenuItem(title: "Camera", children: cameras.map { device in
+                BubbleMenuItem(title: device.name, checked: device.id == (model.bubbleEnabled ? model.selectedCameraID : ""),
+                    action: { [weak self] in
+                        self?.changeSource { [weak self] in
+                            self?.model.chooseCamera(device.id)
+                        }
+                    })
+            }))
+        }
+        let microphones = [CaptureDeviceInfo(id: "", name: "System default")] + model.mics
+        items.append(BubbleMenuItem(title: "Microphone", children: microphones.map { device in
+            BubbleMenuItem(title: device.name, checked: device.id == model.selectedMicID, action: { [weak self] in
+                self?.changeSource { [weak self] in
+                    self?.model.chooseMicrophone(device.id)
+                }
+            })
+        }))
+        items.append(BubbleMenuItem(title: "Recording area", children: [
+            BubbleMenuItem(title: "Full Screen", checked: model.captureMode == .fullScreen,
+                action: { [weak self] in self?.changeSource { [weak self] in self?.model.captureMode = .fullScreen } }),
+            BubbleMenuItem(title: "Select area…", checked: model.captureMode == .area,
+                action: { [weak self] in self?.pickAreaDuringCapture() })
+        ]))
+        if !model.meetingMode {
+            items.append(BubbleMenuItem(title: "System audio", checked: model.systemAudioEnabled,
+                action: { [weak self] in self?.changeSource { [weak self] in self?.model.systemAudioEnabled.toggle() } }))
+            items.append(.separator)
+            items.append(BubbleMenuItem(title: "Size", children: BubbleSize.allCases.map { size in
+                BubbleMenuItem(title: size.label, checked: size == model.bubbleSize,
+                    action: { [weak self] in self?.model.bubbleSize = size })
+            }))
+            items.append(BubbleMenuItem(title: "Shape", children: BubbleShape.allCases.map { shape in
+                BubbleMenuItem(title: shape.label, checked: shape == model.bubbleShape,
+                    action: { [weak self] in self?.model.bubbleShape = shape })
+            }))
+            items.append(BubbleMenuItem(title: "Mirror me", checked: model.mirrorCamera,
+                action: { [weak self] in self?.model.mirrorCamera.toggle() }))
+        }
+        items.append(.separator)
+        items.append(BubbleMenuItem(title: "Show notes", checked: model.notesVisible,
+            action: { [weak self] in self?.model.notesVisible.toggle() }))
+        items.append(BubbleMenuItem(title: "Stop & save", action: { [weak self] in self?.finishRecording() }))
         bubbleMenu.show(items, at: NSEvent.mouseLocation)
+    }
+
+    private func pickAreaDuringCapture() {
+        guard model.isActive, !model.isSwitching else { return }
+        let running = model.isRecording
+        model.isSwitching = true
+        Task {
+            if running { await recorder.pause() }
+            guard model.phase == .paused else { model.isSwitching = false; return }
+            presentAreaSelector { [weak self] in
+                guard let self else { return }
+                Task {
+                    defer { self.model.isSwitching = false }
+                    await self.applySources(resume: running)
+                }
+            }
+        }
     }
 
     // MARK: Area selection
 
-    private func presentAreaSelector() {
+    private func presentAreaSelector(completion: (() -> Void)? = nil) {
         Diagnostics.snapshot("presentAreaSelector")
         guard let screen = NSScreen.main ?? NSScreen.screens.first else {
+            completion?()
             Log.write("presentAreaSelector — BLOCKED, no NSScreen available")
             return
         }
@@ -1064,7 +1157,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         setAuxUIHidden(true)
         let selector = AreaSelectorWindow(screen: screen) { [weak self] localRect in
             guard let self else { return }
-            defer { self.areaSelector?.close(); self.areaSelector = nil; self.setAuxUIHidden(false) }
+            defer { self.areaSelector?.close(); self.areaSelector = nil; self.setAuxUIHidden(false); completion?() }
             guard let localRect else {
                 Log.write("presentAreaSelector — cancelled (Esc or invalid drag)")
                 // Cancelled: fall back to full screen if nothing was chosen before.
@@ -1111,7 +1204,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func currentParams() -> SegmentParams {
         // Retain the window ID for devices without a separate movie output.
-        recorder.bubbleWindowNumber = model.bubbleEnabled ? bubbleWindow.windowNumber : nil
+        recorder.bubbleWindowNumber = model.bubbleEnabled && !model.selectedCameraID.isEmpty ? bubbleWindow.windowNumber : nil
         return SegmentParams(
             micID: model.selectedMicID,
             systemAudio: model.systemAudioEnabled,
@@ -1119,7 +1212,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             region: model.captureMode == .area ? model.captureRegion : nil,
             quality: model.quality,
             editable: editableSession,
-            captureMic: micUsable())
+            captureMic: micUsable(), meeting: model.meetingMode)
     }
 
     /// Mic access: ask if never asked; if denied, record without the mic and
@@ -1176,7 +1269,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func beginRecording() {
-        guard recorder.canStart, !model.isSaving, !model.isStarting else { return }
+        guard recorder.canStart, !model.isSaving, !model.isStarting, areaSelector == nil else { return }
         guard ensureScreenPermission() else { return }
         Log.write("beginRecording — mode=\(model.captureMode) bubble=\(model.bubbleEnabled) meeting=\(model.meetingMode) editable=\(model.editableMode) cam=[\(model.selectedCameraID)] mic=[\(model.selectedMicID)] sysAudio=\(model.systemAudioEnabled)")
         Diagnostics.snapshot("beginRecording")
@@ -1194,6 +1287,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
         // Editable mode needs a camera (recorded separately).
+        model.bubbleSize = .medium
+        model.bubbleShape = .circle
         editableSession = model.shouldRecordEditable
         bubbleControls.setEditable(editableSession)
         recordingMicID = model.selectedMicID
@@ -1203,6 +1298,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         model.armed = false
         model.statusMessage = "Preparing…"
         applyBubbleVisibilityAndLayout()   // reveal the camera face so the capture filter includes it
+        fitBubbleToArea()
         let params = currentParams()
         if editableSession {
             let cam = FileManager.default.temporaryDirectory
@@ -1210,110 +1306,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             editableCamURL = cam
             camera.startRecording(to: cam)
         }
-        Task { await recorder.start(params) }
-    }
-
-    // MARK: Presenter mode
-
-    private func beginPresenterRecording() {
-        guard recorder.canStart, !model.isSaving, !model.isStarting else { return }
-        guard ensureScreenPermission() else { return }
-        guard !model.selectedCameraID.isEmpty else {
-            model.statusMessage = "Pick a camera for presenter mode"
-            Log.write("PRESENTER begin BLOCKED — no camera selected")
-            return
+        Task {
+            if shouldShowBubble { await camera.waitUntilRunning() }
+            await recorder.start(params)
         }
-        if let diskMessage = RecordingController.lowDiskStartMessage() {
-            model.statusMessage = diskMessage
-            return
-        }
-        Log.write("PRESENTER begin — cam=[\(model.selectedCameraID)] mic=[\(model.selectedMicID)] scriptChars=\(model.presenterScript.count) sysAudio=\(model.systemAudioEnabled)")
-        Diagnostics.snapshot("beginPresenterRecording")
-        presenterSession = true
-        editableSession = false
-        recordingMicID = model.selectedMicID
-        pendingMicRebind = false
-        model.isStarting = true
-        regionIndicator.setRecording(true)
-        model.armed = false
-        model.presenterShowingScreen = false
-        model.teleprompterRunning = false
-        model.statusMessage = "Preparing…"
-
-        let screen = NSScreen.main
-
-        // Corner bubble out of the way — presenter mode has its own windows.
-        bubbleWindow.orderOut(nil)
-        bubbleControls.orderOut(nil)
-
-        // Full-screen face.
-        camera.startIfNeeded()
-        presenterCamera.setMirror(model.mirrorCamera)
-        presenterCamera.setCameraActive(true)
-        presenterCamera.cover(screen)
-        presenterCamera.orderFrontRegardless()
-
-        // Hidden teleprompter (an app window → excluded from the capture).
-        teleprompter.setFontSize(CGFloat(model.teleprompterFontSize))
-        teleprompter.setSpeed(model.teleprompterSpeed)
-        teleprompter.setScript(model.presenterScript)
-        teleprompter.restart()
-        teleprompter.place(on: screen)
-        teleprompter.orderFrontRegardless()
-
-        // Control bar (also excluded from capture).
-        presenterControls.setRunning(false)
-        presenterControls.setShowingScreen(false)
-        presenterControls.place(on: screen)
-        presenterControls.orderFrontRegardless()
-
-        // Re-admit the full-screen camera window into the capture, like the bubble.
-        recorder.bubbleWindowNumber = presenterCamera.windowNumber
-        Log.write("PRESENTER windows up — cameraWin=\(presenterCamera.windowNumber) teleprompterWin=\(teleprompter.windowNumber) controlsWin=\(presenterControls.windowNumber)")
-
-        let params = SegmentParams(
-            micID: model.selectedMicID,
-            systemAudio: model.systemAudioEnabled,
-            bubbleEnabled: true,       // re-admit the presenter camera window
-            region: nil,               // always full screen
-            quality: model.quality,
-            editable: false,
-            captureMic: micUsable())
-        Task { await recorder.start(params) }
-    }
-
-    /// Flip between "your face fills the frame" and "your screen shows" mid-recording.
-    private func togglePresenterView() {
-        guard presenterSession else { return }
-        model.presenterShowingScreen.toggle()
-        Log.write("PRESENTER toggle view → showingScreen=\(model.presenterShowingScreen)")
-        if model.presenterShowingScreen {
-            presenterCamera.orderOut(nil)           // reveal the desktop underneath
-        } else {
-            presenterCamera.orderFrontRegardless()  // face again
-        }
-        teleprompter.orderFrontRegardless()         // keep reader + controls on top
-        presenterControls.setShowingScreen(model.presenterShowingScreen)
-        presenterControls.orderFrontRegardless()
-    }
-
-    private func teleprompterPlayPause() {
-        if teleprompter.isRunning { teleprompter.pause() } else { teleprompter.play() }
-        model.teleprompterRunning = teleprompter.isRunning
-        presenterControls.setRunning(teleprompter.isRunning)
-        Log.write("TELEPROMPTER \(teleprompter.isRunning ? "play" : "pause")")
-    }
-
-    private func endPresenterUI() {
-        Log.write("PRESENTER end — tearing down full-screen UI")
-        presenterSession = false
-        teleprompter.pause()
-        model.teleprompterRunning = false
-        model.presenterShowingScreen = false
-        presenterCamera.orderOut(nil)
-        teleprompter.orderOut(nil)
-        presenterControls.orderOut(nil)
-        camera.stop()   // release the camera device when the session ends
     }
 
     private func pauseRecording() {
@@ -1323,15 +1319,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func resumeRecording() {
-        guard model.phase == .paused else { return }
+        guard model.phase == .paused, !model.isSwitching else { return }
         Log.write("ACTION resume (next clip)")
-        recorder.bubbleWindowNumber = model.bubbleEnabled ? bubbleWindow.windowNumber : nil
+        recorder.bubbleWindowNumber = model.bubbleEnabled && !model.selectedCameraID.isEmpty ? bubbleWindow.windowNumber : nil
         Task { await recorder.resume() }
     }
 
     private func finishRecording() {
         guard model.phase != .idle else { Log.write("finishRecording ignored — already idle"); return }
-        Log.write("finishRecording — phase=\(model.phase) editable=\(editableSession) presenter=\(presenterSession) clips=\(recorder.clipCount)")
+        areaSelector?.close()
+        areaSelector = nil
+        model.isSwitching = false
+        Log.write("finishRecording — phase=\(model.phase) editable=\(editableSession) clips=\(recorder.clipCount)")
         Task { await recorder.finish() }
     }
 
@@ -1437,9 +1436,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     /// Re-record the last clip in place (replaces it; earlier clips stay).
     private func retakeRecording() {
-        guard model.phase == .paused else { return }
+        guard model.phase == .paused, !model.isSwitching else { return }
         Log.write("ACTION retake — recording replacement")
-        recorder.bubbleWindowNumber = model.bubbleEnabled ? bubbleWindow.windowNumber : nil
+        recorder.bubbleWindowNumber = model.bubbleEnabled && !model.selectedCameraID.isEmpty ? bubbleWindow.windowNumber : nil
         Task { await recorder.retakeLast() }
     }
 

@@ -53,11 +53,13 @@ struct Recording: Identifiable, Hashable {
 @MainActor
 final class LibraryModel: ObservableObject {
     @Published var recordings: [Recording] = []
-    @Published var projects: [ProjectRef] = []
     @Published var thumbnails: [URL: NSImage] = [:]
     @Published var durations: [URL: String] = [:]
     /// The recording shown in the Library preview.
     @Published var selectedURL: URL?
+
+    @Published var meetingStatus: [URL: String] = [:]
+    @Published var meetingTranscripts: [URL: URL] = [:]
 
     // Wired by AppDelegate.
     var onReveal: ((URL) -> Void)?
@@ -68,8 +70,6 @@ final class LibraryModel: ObservableObject {
     var onDelete: ((URL) -> Void)?
     var onOpenFolder: (() -> Void)?
     var onOpenLibrary: (() -> Void)?
-    var onEditProject: ((ProjectRef) -> Void)?
-    var onDeleteProject: ((ProjectRef) -> Void)?
 
     func refresh() {
         let fm = FileManager.default
@@ -95,16 +95,24 @@ final class LibraryModel: ObservableObject {
         if !recordings.contains(where: { $0.url == selectedURL }) {
             selectedURL = recordings.first?.url
         }
-        projects = Projects.all()
         // Prune caches for files deleted outside the app, or they grow forever.
-        let valid = Set(recordings.map(\.url) + projects.map(\.screenURL))
+        let valid = Set(recordings.map(\.url))
+        meetingStatus = meetingStatus.filter { valid.contains($0.key) }
+        meetingTranscripts = meetingTranscripts.filter { valid.contains($0.key) && fm.fileExists(atPath: $0.value.path) }
+        for item in recordings where meetingStatus[item.url] == nil {
+            let file = TranscribeModel.meetingTranscriptURL(for: item.url)
+            if fm.fileExists(atPath: file.path) {
+                meetingTranscripts[item.url] = file
+                meetingStatus[item.url] = "Meeting transcript saved in Downloads."
+            }
+        }
         thumbnails = thumbnails.filter { valid.contains($0.key) }
         durations = durations.filter { valid.contains($0.key) }
         loadMetadata()
     }
 
     private func loadMetadata() {
-        let urls = recordings.map { $0.url } + projects.map { $0.screenURL }
+        let urls = recordings.map { $0.url }
         for url in urls where thumbnails[url] == nil {
             Task.detached(priority: .utility) {
                 let (img, dur) = await RecordingsLibrary.metadata(for: url)

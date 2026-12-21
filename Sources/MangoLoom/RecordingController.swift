@@ -3,12 +3,14 @@ import AVFoundation
 import AppKit
 
 enum RecordingError: LocalizedError {
+    case missingMeetingAudio
     case noDisplay
     case areaUnavailable
     case cannotExcludeOverlays
     case exportFailed
     var errorDescription: String? {
         switch self {
+        case .missingMeetingAudio: return "Meeting mode needs both your mic and system audio. Check permissions and the selected microphone."
         case .cannotExcludeOverlays: return "Couldn’t hide notes and recording controls. Reopen Mango Loom and try again."
         case .areaUnavailable: return "The selected display or area changed. Select the area again."
         case .noDisplay:    return "No display available to record."
@@ -50,6 +52,7 @@ struct SegmentParams {
     /// False when macOS microphone access is off: record screen (+ system
     /// audio) without the mic instead of failing the whole recording.
     var captureMic: Bool = true
+    var meeting: Bool = false
 }
 
 /// Records the screen with ScreenCaptureKit. Pausing finalizes the current
@@ -104,10 +107,11 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
     private var interruptRecoveryCount = 0   // auto-resume attempts after a system stop
     private var diskMonitor: Task<Void, Never>?
 
-    // Microphone, captured separately so audio-device changes can't kill the
-    // screen stream. Only used when system audio is off (the common case).
+    // Meeting mode keeps the microphone separate from computer audio.
     private let micRecorder = MicRecorder()
     private var separateMic = false
+    private var screenStart = 0.0
+    private var micOffsets: [URL: Double] = [:]
     private var currentMicURL: URL?
     private var micForSegment: [URL: URL] = [:]   // screen segment URL → mic audio URL
 
@@ -205,8 +209,9 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
 
         // Use in-stream audio so a single take can be moved without a second copy.
         replacingLast = false
-        separateMic = false
-        Log.write("mic in-stream (single-file capture, no post-mux)")
+        separateMic = p.meeting
+        micOffsets.removeAll()
+        Log.write(separateMic ? "Meeting: independent microphone and call audio" : "In-stream audio")
 
         await startSegment(p)
         if stream != nil { startDiskMonitor() }   // watch free space for the whole session
@@ -219,6 +224,14 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
         await stopCurrentStream()
         phase = .paused
         onPhaseChange?(.paused, rejectedRetake ? "Retake failed. The previous clip is still saved." : "Paused")
+    }
+
+    func updateSources(_ new: SegmentParams) {
+        guard phase == .paused, !transitioning, let old = params else { return }
+        params = SegmentParams(micID: new.micID, systemAudio: old.meeting || new.systemAudio,
+                               bubbleEnabled: !old.meeting && new.bubbleEnabled, region: new.region,
+                               quality: old.quality, editable: old.editable,
+                               captureMic: new.captureMic, meeting: old.meeting)
     }
 
     func resume() async {
@@ -297,8 +310,10 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
             if wasMove {
                 try FileManager.default.moveItem(at: segs[0], to: finalURL)   // instant, no extra space
             } else if canMerge {
-                if separateMic { try await composeWithMic(segs, to: finalURL) }   // mux the separate mic in
-                else { try await merge(segs, to: finalURL) }
+                let microphones = Dictionary(uniqueKeysWithValues: micForSegment.map { clip, url in
+                    (clip, RecordingAssembler.Microphone(url: url, offset: micOffsets[clip] ?? 0))
+                })
+                try await RecordingAssembler.merge(segs, meeting: separateMic, microphones: microphones, to: finalURL)
             } else {
                 throw RecordingError.exportFailed                                 // → salvage below
             }
@@ -401,8 +416,7 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
             var exceptions: [SCWindow] = []
             guard let myApp else { throw RecordingError.cannotExcludeOverlays }
             prepareBubble(for: url, params: p)
-            // Exclude the preview when the camera has its own track. Presenter
-            // mode and cameras without movie output still use the window path.
+            // Only cameras without a separate movie output use the window path.
             if currentBubble == nil, p.bubbleEnabled, !p.editable, let num = bubbleWindowNumber,
                let bubble = content.windows.first(where: { $0.windowID == CGWindowID(num) }) {
                 exceptions.append(bubble)
@@ -431,7 +445,7 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
             config.queueDepth = 8
             // Always at least 60 fps.
             config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(60, p.quality.fps)))
-            config.capturesAudio = p.systemAudio
+            config.capturesAudio = p.meeting || p.systemAudio
             config.sampleRate = 48_000
             config.channelCount = 2
             // When the mic is recorded separately, keep it out of the screen
@@ -467,23 +481,34 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
                 options: [.userInitiated, .idleSystemSleepDisabled, .idleDisplaySleepDisabled],
                 reason: "Mango Loom screen recording")   // display sleep stops the stream
 
+            if separateMic {
+                guard p.captureMic, await micRecorder.begin(deviceID: p.micID) else {
+                    throw RecordingError.missingMeetingAudio
+                }
+                let micURL = url.deletingLastPathComponent().appendingPathComponent("mic-\(segmentCounter).m4a")
+                currentMicURL = micURL
+                guard await micRecorder.startSegment(to: micURL), await micRecorder.waitForFirstSample() else {
+                    throw RecordingError.missingMeetingAudio
+                }
+            }
             timingStream = stream
-            currentBubble?.screenStart = BubbleTake.now
+            screenStart = BubbleTake.now
+            currentBubble?.screenStart = screenStart
             try await stream.startCapture()
             self.stream = stream
             self.recordingOutput = recOutput
-            if separateMic {
-                let micURL = (sessionDir ?? FileManager.default.temporaryDirectory)
-                    .appendingPathComponent("mic-\(segmentCounter).m4a")
-                currentMicURL = micURL
-                micRecorder.startSegment(to: micURL)
-            }
             phase = .recording
             onPhaseChange?(.recording, "Recording…")
             Log.write("SEGMENT \(segmentCounter) capture STARTED (separateMic=\(separateMic), micStarted=\(!separateMic || currentMicURL != nil))")
             startFrameWatchdog(for: segmentCounter)
         } catch {
             timingStream = nil
+            if let mic = currentMicURL {
+                _ = await micRecorder.stopSegment()
+                try? FileManager.default.removeItem(at: mic)
+                currentMicURL = nil
+            }
+            if separateMic { micRecorder.end() }
             await currentBubble?.stop()
             currentBubble?.remove()
             currentBubble = nil
@@ -538,9 +563,12 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
     private func finalizeCurrentSegment() async {
         var micURL: URL?
         if separateMic, let m = currentMicURL {
-            await micRecorder.stopSegment()
+            if let start = await micRecorder.stopSegment(), let clip = currentSegmentURL {
+                micOffsets[clip] = start - screenStart
+            }
+            micRecorder.end()
             currentMicURL = nil
-            await Self.waitUntilFinalized(m)
+            // stopSegment awaits AVAssetWriter.finishWriting.
             micURL = m
         }
         timingStream = nil
@@ -555,13 +583,22 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
         if fileCapture == nil { await Self.waitUntilFinalized(url) }
         if replacingLast {
             replacingLast = false
-            guard await Self.validate(url).ok, take == nil || take?.cameraStart != nil else {
+            var meetingAudioReady = !separateMic
+            if separateMic, let micURL, micOffsets[url] != nil {
+                let incoming = try? await AVURLAsset(url: url).loadTracks(withMediaType: .audio)
+                let local = try? await AVURLAsset(url: micURL).loadTracks(withMediaType: .audio)
+                meetingAudioReady = incoming?.first != nil && local?.first != nil
+            }
+            guard meetingAudioReady, await Self.validate(url).ok, take == nil || take?.cameraStart != nil else {
                 take?.remove()
+                if let micURL { try? FileManager.default.removeItem(at: micURL) }
+                micOffsets.removeValue(forKey: url)
                 Log.write("RETAKE invalid replacement, keeping the previous clip")
                 rejectedRetake = true
                 return
             }
             if let last = segments.popLast() {
+                micOffsets.removeValue(forKey: last)
                 bubbles.removeValue(forKey: last)?.remove()
                 try? FileManager.default.removeItem(at: last)
                 if let mic = micForSegment.removeValue(forKey: last) { try? FileManager.default.removeItem(at: mic) }
@@ -693,72 +730,6 @@ final class RecordingController: NSObject, SCStreamDelegate, SCRecordingOutputDe
     private func stopDiskMonitor() {
         diskMonitor?.cancel()
         diskMonitor = nil
-    }
-
-    // MARK: Merge
-
-    private func merge(_ urls: [URL], to output: URL) async throws {
-        let composition = AVMutableComposition()
-        let vTrack = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)
-        var audio = RecordingAudio()
-        var cursor = CMTime.zero
-        for url in urls {
-            let asset = AVURLAsset(url: url)
-            let duration = try await asset.load(.duration)
-            guard let vTrack, duration.isNumeric, duration > .zero,
-                  let video = try await asset.loadTracks(withMediaType: .video).first else {
-                throw RecordingError.exportFailed
-            }
-            let range = CMTimeRange(start: .zero, duration: duration)
-            try vTrack.insertTimeRange(range, of: video, at: cursor)
-            try await audio.append(asset, range: range, to: composition, at: cursor)
-            cursor = CMTimeAdd(cursor, duration)
-        }
-
-        // Lossless concat when possible; fall back to a re-encode.
-        if let pass = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough) {
-            do { try await pass.export(to: output, as: .mov); return }
-            catch { Log.write("passthrough export failed, re-encoding: \(Self.describe(error))") }
-        }
-        guard let export = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetHighestQuality) else {
-            throw RecordingError.exportFailed
-        }
-        try await export.export(to: output, as: .mov)
-    }
-
-    /// Stitch the screen segments into one video, muxing each segment's separate
-    /// mic file onto it. Used whenever the mic was captured independently.
-    private func composeWithMic(_ screenURLs: [URL], to output: URL) async throws {
-        let composition = AVMutableComposition()
-        let vTrack = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)
-        let aTrack = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
-        var cursor = CMTime.zero
-        for screen in screenURLs {
-            let sAsset = AVURLAsset(url: screen)
-            let dur = try await sAsset.load(.duration)
-            if let v = try await sAsset.loadTracks(withMediaType: .video).first {
-                try vTrack?.insertTimeRange(CMTimeRange(start: .zero, duration: dur), of: v, at: cursor)
-            }
-            if let micURL = micForSegment[screen] {
-                let mAsset = AVURLAsset(url: micURL)
-                let mDur = try await mAsset.load(.duration)
-                if let a = try await mAsset.loadTracks(withMediaType: .audio).first {
-                    let len = CMTimeMinimum(dur, mDur)   // clamp to the screen clip so audio can't drift past video
-                    if len > .zero {
-                        try? aTrack?.insertTimeRange(CMTimeRange(start: .zero, duration: len), of: a, at: cursor)
-                    }
-                }
-            }
-            cursor = CMTimeAdd(cursor, dur)
-        }
-        if let pass = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough) {
-            do { try await pass.export(to: output, as: .mov); return }
-            catch { Log.write("mic-mux passthrough failed, re-encoding: \(Self.describe(error))") }
-        }
-        guard let export = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetHighestQuality) else {
-            throw RecordingError.exportFailed
-        }
-        try await export.export(to: output, as: .mov)
     }
 
     private func cleanupSession(preserveRemaining: Bool = false) {
@@ -982,9 +953,9 @@ extension RecordingController: SCStreamOutput {
                 sawScreenFrame = true
                 let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds
                 Task { @MainActor in
-                    guard self.timingStream === stream, let take = self.currentBubble,
-                          abs(pts - take.screenStart) < 10 else { return }
-                    take.screenStart = pts
+                    guard self.timingStream === stream, abs(pts - self.screenStart) < 10 else { return }
+                    self.screenStart = pts
+                    self.currentBubble?.screenStart = pts
                 }
                 Log.write("first SCREEN frame")
             }

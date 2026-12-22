@@ -215,6 +215,7 @@ struct SpeakerEditor: View {
     @ObservedObject private var store = VoiceProfileStore.shared
     @AppStorage("matchVoiceProfiles") private var matching = true
     @State private var selected: Set<String> = []
+    @State private var review: [String: VoiceProfiles.Outcome] = [:]
     @State private var saving = false
     @State private var saveTask: Task<Void, Never>?
 
@@ -278,24 +279,28 @@ struct SpeakerEditor: View {
         saving = true
         saveTask = Task { @MainActor in
             defer { saving = false }
-            var enrollment: [(VoicePrint, String)] = []
+            var enrollment: [VoiceProfiles.Request] = []
             var savedNames = false
             do {
-                for role in roles where requested.contains(role) {
-                    let voice: VoicePrint
-                    if let available = voices[role] {
-                        voice = available
-                    } else if let movie, let sample = samples.first(where: { $0.role == role }) {
-                        voice = try await Transcriber().voiceForEnrollment(sample, movie: movie)
-                    } else { throw VoiceProfiles.ProfileError.unclear }
-                    enrollment.append((voice, labels.label(role)))
-                }
                 try Task.checkCancellation()
                 try save(labels)
                 savedNames = true
+                for role in roles where requested.contains(role) {
+                    try Task.checkCancellation()
+                    var voice = voices[role]
+                    if voice == nil, let movie, let sample = samples.first(where: { $0.role == role }) {
+                        voice = try? await Transcriber().voiceForEnrollment(sample, movie: movie)
+                    }
+                    enrollment.append(.init(role: role, name: labels.label(role), voice: voice))
+                }
+                try Task.checkCancellation()
                 if !enrollment.isEmpty {
-                    try store.update { profiles in
-                        for (voice, name) in enrollment { try profiles.remember(voice, as: name) }
+                    var outcomes: [String: VoiceProfiles.Outcome] = [:]
+                    try store.update { profiles in outcomes = profiles.enroll(enrollment) }
+                    selected = []
+                    if outcomes.values.contains(where: \.skipped) {
+                        review = outcomes
+                        return
                     }
                 }
                 dismiss()
@@ -307,6 +312,21 @@ struct SpeakerEditor: View {
     }
 
     var body: some View {
+        Group {
+            if review.isEmpty {
+                editor
+            } else {
+                VoiceSaveReview(roles: roles, names: cleaned, outcomes: review,
+                                movie: movie, samples: samples, edit: { review = [:] })
+            }
+        }
+        .disabled(saving)
+        .interactiveDismissDisabled(saving)
+        .padding(24).frame(width: offersProfiles ? 625 : 490)
+        .onDisappear { preview.stop(); saveTask?.cancel() }
+    }
+
+    private var editor: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Name speakers").font(.title2.bold())
             Text("Play a sample to check each voice. Give split rows the same name if they belong to one person.")
@@ -362,9 +382,55 @@ struct SpeakerEditor: View {
                     .keyboardShortcut(.defaultAction).disabled(!canSave)
             }
         }
-        .disabled(saving)
-        .interactiveDismissDisabled(saving)
-        .padding(24).frame(width: offersProfiles ? 625 : 490)
-        .onDisappear { preview.stop(); saveTask?.cancel() }
+    }
+}
+
+/// Report only after the transcript and any compatible profiles have been
+/// committed. Closing this view never writes the transcript a second time.
+struct VoiceSaveReview: View {
+    @Environment(\.dismiss) private var dismiss
+    let roles: [String]
+    let names: MeetingSpeakers
+    let outcomes: [String: VoiceProfiles.Outcome]
+    let movie: URL?
+    let samples: [VoiceSample]
+    let edit: () -> Void
+    @StateObject private var preview = VoicePreview()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Label("Speaker names saved", systemImage: "checkmark.circle.fill")
+                .font(.title2.bold()).foregroundStyle(.primary, .green)
+            Text("All names apply to this recording. Skipped samples won’t change future matches.")
+                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    ForEach(roles, id: \.self) { role in
+                        if let outcome = outcomes[role] {
+                            HStack(spacing: 12) {
+                                if let movie, let sample = samples.first(where: { $0.role == role }) {
+                                    ListenButton(preview: preview, sample: sample, url: movie, example: true)
+                                }
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("\(role) · \(names.label(role))").fontWeight(.medium)
+                                    Label(outcome.rawValue, systemImage: outcome.skipped
+                                          ? "exclamationmark.triangle" : "checkmark.circle")
+                                        .foregroundStyle(outcome.skipped ? Color.orange : Color.green)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                Spacer()
+                            }
+                        }
+                    }
+                }.padding(4)
+            }.frame(height: min(300, CGFloat(outcomes.count * 68)))
+            if preview.failed { Text("Couldn’t play this sample.").foregroundStyle(.red) }
+            HStack {
+                Button("Edit speakers") { preview.stop(); edit() }
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .onDisappear { preview.stop() }
     }
 }

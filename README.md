@@ -100,7 +100,15 @@ when one profile matches clearly. Use **Add sample** on a matched row
 to confirm a different recording of that person. With two or more saved
 samples, at least two must agree. Similar scores for different people block
 automatic naming. Brief or ambiguous voices keep their source or speaker labels. Check automatic guesses before sharing a transcript.
-Changing a label by itself affects only that recording. **Settings → Voice
+Changing a label by itself affects only that recording.
+
+If a checked sample sounds different from a saved voice, Mango Loom keeps
+the name on this recording and skips that sample. Other compatible samples
+still save. The review lists each checked row and lets you replay it. If
+several rows for a new name disagree, listen and choose one clear example.
+You can keep the transcript labels without adding any voice samples.
+
+**Settings → Voice
 profiles** lets you pause matching or forget a profile. Forgetting doesn’t
 rewrite existing transcripts. Re-transcribe an older file if the available
 preview is too short for enrollment.

@@ -6,6 +6,58 @@ final class VoiceProfileTests: XCTestCase {
     private let first = VoicePrint(vector: [1, 0, 0], seconds: 4)
     private let second = VoicePrint(vector: [0, 1, 0], seconds: 5)
 
+    func testBatchKeepsCompatibleSamplesAndReportsEachRejectedRole() throws {
+        let store = VoiceProfileStore(keychain: nil)
+        try store.update { try $0.remember(first, as: "Alex") }
+        let similar = VoicePrint(vector: [0.8, 0, 0.6], seconds: 3)
+        let requests: [VoiceProfiles.Request] = [
+            .init(role: "Speaker 1", name: "Alex", voice: second),
+            .init(role: "Speaker 3", name: "Sam", voice: second),
+            .init(role: "Speaker 4", name: "alex", voice: similar),
+            .init(role: "Speaker 5", name: "Pat", voice: nil)
+        ]
+        var results: [String: VoiceProfiles.Outcome] = [:]
+        try store.update { results = $0.enroll(requests) }
+        XCTAssertEqual(results, ["Speaker 1": .mismatch, "Speaker 3": .added,
+                                 "Speaker 4": .added, "Speaker 5": .unclear])
+        XCTAssertEqual(store.profiles.sampleCount(for: "Alex"), 2)
+        XCTAssertEqual(store.profiles.match(second), "Sam")
+        XCTAssertEqual(store.profiles.match(first), "Alex")
+        XCTAssertEqual(store.profiles.names, ["Alex", "Sam"])
+        let saved = store.profiles
+        try store.update { results = $0.enroll(requests) }
+        XCTAssertEqual(results["Speaker 3"], .duplicate)
+        XCTAssertEqual(results["Speaker 4"], .duplicate)
+        XCTAssertEqual(store.profiles, saved)
+    }
+
+    func testBatchCannotUseAnotherNewSampleToPassTheVoiceCheck() throws {
+        var profiles = VoiceProfiles()
+        try profiles.remember(first, as: "Sam")
+        let bridge = VoicePrint(vector: [0.8, 0.6, 0], seconds: 4)
+        let unrelated = VoicePrint(vector: [0.28, 0.96, 0], seconds: 4)
+        let results = profiles.enroll([
+            .init(role: "A", name: "Sam", voice: bridge),
+            .init(role: "B", name: "Sam", voice: unrelated)
+        ])
+        XCTAssertEqual(results, ["A": .added, "B": .mismatch])
+        XCTAssertEqual(profiles.sampleCount(for: "Sam"), 2)
+    }
+
+    func testBatchWithConflictingNewNameDoesNotGuessBasedOnRowOrder() {
+        let requests: [VoiceProfiles.Request] = [
+            .init(role: "One", name: "Alex", voice: first),
+            .init(role: "Two", name: " alex ", voice: second)
+        ]
+        for order in [requests, Array(requests.reversed())] {
+            var profiles = VoiceProfiles()
+            XCTAssertEqual(profiles.enroll(order), ["One": .split, "Two": .split])
+            XCTAssertTrue(profiles.names.isEmpty)
+            XCTAssertEqual(profiles.enroll([requests[0]])["One"], .added)
+            XCTAssertEqual(profiles.match(first), "Alex")
+        }
+    }
+
     func testPreviewProfilesStayInMemory() throws {
         let store = VoiceProfileStore(keychain: nil)
         try store.update { try $0.remember(first, as: "Example") }

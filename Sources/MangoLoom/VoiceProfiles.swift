@@ -4,8 +4,8 @@ import SwiftUI
 
 /// Enrollment is explicit. Neither recognition nor a manual name correction
 /// updates a reference vector. Names are local to this Mac's login keychain.
-struct VoiceProfiles: Codable {
-    private struct Profile: Codable {
+struct VoiceProfiles: Codable, Equatable {
+    private struct Profile: Codable, Equatable {
         var name: String
         var references: [[Float]]
     }
@@ -22,7 +22,7 @@ struct VoiceProfiles: Codable {
             switch self {
             case .unclear: return "This voice needs more clear speech. Uncheck Remember to save just the name."
             case .keychain: return "Couldn’t access voice profiles. Check your login keychain and try again."
-            case .conflictingName: return "That name belongs to a different sounding voice. Use a different name or forget the old profile in Settings."
+            case .conflictingName: return "This sample was too different from the saved voice."
             }
         }
     }
@@ -32,13 +32,71 @@ struct VoiceProfiles: Codable {
         return zip(a, b).reduce(Float.zero) { $0 + $1.0 * $1.1 }
     }
 
+    private static let minimumSimilarity: Float = 0.64
+
+    struct Request {
+        let role: String
+        let name: String
+        let voice: VoicePrint?
+    }
+
+    enum Outcome: String {
+        case added = "Sample saved"
+        case duplicate = "Sample already saved"
+        case unclear = "Skipped. Couldn’t get a clear sample."
+        case mismatch = "Skipped. Too different from the saved voice."
+        case split = "Skipped. These rows sound different. Choose one clear sample."
+
+        var skipped: Bool { self != .added && self != .duplicate }
+    }
+
+    /// Validate each row against the profiles from before this save. A new
+    /// sample must never act as a bridge for a conflicting one in the same batch.
+    mutating func enroll(_ requests: [Request]) -> [String: Outcome] {
+        let original = self
+        var results: [String: Outcome] = [:]
+        for request in requests {
+            let name = request.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let voice = request.voice, voice.usable else {
+                results[request.role] = .unclear
+                continue
+            }
+            if original.sampleCount(for: name) == 0 {
+                // With no existing reference, don't let row order decide which
+                // of two incompatible samples gets a new person's name.
+                let conflict = requests.contains { other in
+                    guard let sample = other.voice, sample.usable, other.role != request.role,
+                          other.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                            .caseInsensitiveCompare(name) == .orderedSame else { return false }
+                    return Self.similarity(sample.vector, voice.vector) < Self.minimumSimilarity
+                }
+                if conflict {
+                    results[request.role] = .split
+                    continue
+                }
+            }
+            do {
+                var validation = original
+                try validation.remember(voice, as: name)
+                let previous = self
+                try remember(voice, as: name)
+                results[request.role] = self == previous ? .duplicate : .added
+            } catch ProfileError.conflictingName {
+                results[request.role] = .mismatch
+            } catch {
+                results[request.role] = .unclear
+            }
+        }
+        return results
+    }
+
     mutating func remember(_ voice: VoicePrint, as name: String) throws {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard voice.usable, !name.isEmpty, name.count <= 80, !name.contains(":"),
               !name.contains(where: \.isNewline) else { throw ProfileError.unclear }
         if let i = profiles.firstIndex(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) {
             let score = profiles[i].references.map { Self.similarity($0, voice.vector) }.max() ?? -1
-            guard score >= 0.64 else { throw ProfileError.conflictingName }
+            guard score >= Self.minimumSimilarity else { throw ProfileError.conflictingName }
             if score < 0.98 {
                 profiles[i].references = Array((profiles[i].references + [voice.vector]).suffix(4))
             }
@@ -137,8 +195,9 @@ final class VoiceProfileStore: ObservableObject {
 
     func update(_ change: (inout VoiceProfiles) throws -> Void) throws {
         var next = try keychain?.load() ?? profiles
+        let previous = next
         try change(&next)
-        try keychain?.save(next)
+        if next != previous { try keychain?.save(next) }
         profiles = next
         unavailable = false
     }

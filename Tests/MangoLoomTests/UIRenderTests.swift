@@ -147,6 +147,12 @@ final class UIRenderTests: XCTestCase {
                                        samples: VoiceSample.examples(preview),
                                        timeline: preview.map(VoiceSample.init),
                                        voices: references) { _ in }, "15-names", dir)
+        try await render(VoiceSaveReview(roles: ["Speaker 1", "Speaker 3", "Speaker 4"],
+                                         names: labels,
+                                         outcomes: ["Speaker 1": .added, "Speaker 3": .duplicate,
+                                                    "Speaker 4": .mismatch],
+                                         movie: transcript.currentURL, samples: VoiceSample.examples(preview),
+                                         edit: {}).padding(24).frame(width: 625), "16-profile-review", dir)
         let m = AppModel()
         m.cameras = [.init(id: "demo", name: "Test camera")]
         m.selectedCameraID = "demo"

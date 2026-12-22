@@ -98,13 +98,15 @@ extension Transcriber {
         }
         words.sort { $0.start < $1.start }
         // The two recognizers can place the same boundary word on opposite
-        // sides of the switch. Only collapse matches that overlap in time.
+        // sides of the switch. Merge only touching or overlapping matches.
         var merged: [Segment] = []
         for word in words {
             if let last = merged.last, last.language != word.language,
-               last.start + last.duration > word.start,
+               last.start + last.duration + 0.001 >= word.start,
                last.text.caseInsensitiveCompare(word.text) == .orderedSame {
-                if word.confidence > last.confidence { merged[merged.count - 1] = word }
+                let end = max(last.start + last.duration, word.start + word.duration)
+                merged[merged.count - 1] = Segment(start: last.start, duration: end - last.start,
+                    text: last.text, language: last.language, confidence: max(last.confidence, word.confidence))
             } else {
                 merged.append(word)
             }

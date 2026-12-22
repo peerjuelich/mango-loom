@@ -107,6 +107,7 @@ final class VoiceTests: XCTestCase {
         let engine = Transcriber(speakerModels: URL(fileURLWithPath: path))
         let transcript = try await engine.transcribe(audio, progress: { _ in })
         print("Synthetic phone\n\(transcript.srt)")
+        XCTAssertFalse(transcript.text.lowercased().contains("summer?\nspeaker 1: summer?"))
         let roles = transcript.words.compactMap(\.speaker).reduce(into: [String]()) { if $0.last != $1 { $0.append($1) } }
         XCTAssertEqual(roles, ["Speaker 1", "Speaker 2", "Speaker 1", "Speaker 2"])
         let samples = VoiceSample.examples(transcript.words)

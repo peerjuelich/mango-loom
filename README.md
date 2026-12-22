@@ -85,8 +85,10 @@ Keychain. Profiles do not contain playable clips or sync via iCloud. The
 original recording and any saved transcript remain separate.
 
 New transcripts, including automatic meeting transcripts, use those names
-when one profile matches clearly. Brief or ambiguous voices keep their source
-or speaker labels. Check automatic guesses before sharing a transcript.
+when one profile matches clearly. Use **Add sample** on a matched row
+to confirm a different recording of that person. With two or more saved
+samples, at least two must agree. Similar scores for different people block
+automatic naming. Brief or ambiguous voices keep their source or speaker labels. Check automatic guesses before sharing a transcript.
 Changing a label by itself affects only that recording. **Settings → Voice
 profiles** lets you pause matching or forget a profile. Forgetting doesn’t
 rewrite existing transcripts. Re-transcribe an older file if the available

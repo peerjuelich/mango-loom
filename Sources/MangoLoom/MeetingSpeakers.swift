@@ -221,19 +221,17 @@ struct SpeakerEditor: View {
                 } label: { Image(systemName: "person.crop.circle") }
                 .menuStyle(.borderlessButton).fixedSize().help("Choose a saved name")
             }
-            if matching, let voice = voices[role], store.profiles.match(voice) == cleaned.label(role),
-               !selected.contains(role) {
-                Label("Matched", systemImage: "checkmark.circle.fill")
-                    .foregroundStyle(.green)
-                    .help("Matches a saved voice. Edit the name to correct this recording.")
-            } else {
-                Toggle("Remember", isOn: Binding(get: { selected.contains(role) }, set: { on in
-                    if on { selected.insert(role) } else { selected.remove(role) }
-                }))
-                .toggleStyle(.checkbox)
-                .disabled(!available)
-                .help(available ? "Save this voice for future recordings" : "Needs at least two seconds of clear speech")
+            let matched = matching && voices[role].flatMap(store.profiles.match) == cleaned.label(role)
+            if matched {
+                Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                    .help("Matched a saved voice. Edit the name to correct this recording.")
             }
+            Toggle(matched ? "Add sample" : "Remember", isOn: Binding(get: { selected.contains(role) }, set: { on in
+                if on { selected.insert(role) } else { selected.remove(role) }
+            }))
+            .toggleStyle(.checkbox)
+            .disabled(!available)
+            .help(available ? "Save this voice for future recordings" : "Needs at least two seconds of clear speech")
         }
     }
 

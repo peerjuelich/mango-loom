@@ -22,6 +22,23 @@ final class VoiceProfileTests: XCTestCase {
         XCTAssertNil(profiles.match(first))
     }
 
+    func testMultipleReferencesRequireAgreementAndRejectSimilarRivals() throws {
+        var profiles = VoiceProfiles()
+        try profiles.remember(first, as: "Alex")
+        try profiles.remember(first, as: "Alex")
+        XCTAssertEqual(profiles.sampleCount(for: "Alex"), 1)
+        let extra = VoicePrint(vector: [0.8, 0.6, 0], seconds: 4)
+        try profiles.remember(extra, as: "Alex")
+        XCTAssertEqual(profiles.sampleCount(for: "Alex"), 2)
+        XCTAssertEqual(profiles.match(first), "Alex")
+        // Very close to the first sample, but unlike the other one.
+        XCTAssertNil(profiles.match(.init(vector: [0.96, -0.28, 0], seconds: 5)))
+        let rival = VoicePrint(vector: [0.96, 0.28, 0], seconds: 4)
+        try profiles.remember(rival, as: "Sam")
+        XCTAssertNil(profiles.match(first))
+        XCTAssertNil(profiles.match(rival))
+    }
+
     func testNamesFollowVoicesAndRespectOverrides() throws {
         let id = "test-voice-\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: id))

@@ -12,6 +12,10 @@ struct VoiceProfiles: Codable {
     private var profiles: [Profile] = []
     var names: [String] { profiles.map(\.name).sorted() }
 
+    func sampleCount(for name: String) -> Int {
+        profiles.first { $0.name.caseInsensitiveCompare(name) == .orderedSame }?.references.count ?? 0
+    }
+
     enum ProfileError: LocalizedError {
         case unclear, keychain, conflictingName
         var errorDescription: String? {
@@ -34,7 +38,7 @@ struct VoiceProfiles: Codable {
               !name.contains(where: \.isNewline) else { throw ProfileError.unclear }
         if let i = profiles.firstIndex(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) {
             let score = profiles[i].references.map { Self.similarity($0, voice.vector) }.max() ?? -1
-            guard score >= 0.42 else { throw ProfileError.conflictingName }
+            guard score >= 0.64 else { throw ProfileError.conflictingName }
             if score < 0.98 {
                 profiles[i].references = Array((profiles[i].references + [voice.vector]).suffix(4))
             }
@@ -45,12 +49,17 @@ struct VoiceProfiles: Codable {
 
     func match(_ voice: VoicePrint) -> String? {
         guard voice.usable else { return nil }
-        let scores = profiles.map { profile in
-            (name: profile.name, score: profile.references.map { Self.similarity($0, voice.vector) }.max() ?? -1)
-        }.sorted { $0.score > $1.score }
-        // Require both a strong similarity and a clear lead over other people.
-        guard let top = scores.first, top.score >= 0.68,
-              top.score - (scores.dropFirst().first?.score ?? -1) >= 0.10 else { return nil }
+        let scores = profiles.compactMap { profile -> (name: String, best: Float, agrees: Bool)? in
+            let ranked = profile.references.map { Self.similarity($0, voice.vector) }.sorted(by: >)
+            guard let best = ranked.first else { return nil }
+            // A lone example must clear a higher threshold. Once two or more
+            // are saved, a single close example can no longer decide a match.
+            let agrees = ranked.count == 1 ? best >= 0.72 : ranked[1] >= 0.68
+            return (profile.name, best, agrees)
+        }.sorted { $0.best > $1.best }
+        // Even a rival with inconsistent references can veto an ambiguous match.
+        guard let top = scores.first, top.agrees,
+              top.best - (scores.dropFirst().first?.best ?? -1) >= 0.12 else { return nil }
         return top.name
     }
 
@@ -150,6 +159,8 @@ struct VoiceProfileSettings: View {
             ForEach(store.profiles.names, id: \.self) { name in
                 HStack {
                     Text(name)
+                    let count = store.profiles.sampleCount(for: name)
+                    Text(count == 1 ? "1 sample" : "\(count) samples").foregroundStyle(.secondary)
                     Spacer()
                     Button("Forget…") { deleting = name }
                 }

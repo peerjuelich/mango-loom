@@ -95,6 +95,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        transcriptionTask?.cancel()
+        transcribeModel.reset()
         Log.write("──────── SESSION END ────────")
     }
 
@@ -892,18 +894,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         showTranscribeSection()
 
         let t = transcribeModel
+        // A language retry keeps using the private copy after the drop expires.
+        let retained = t.retainedImport?.url == url ? t.retainedImport : nil
         t.reset()
         let runID = t.runID
         t.currentURL = url
-        t.fileName = url.deletingPathExtension().lastPathComponent
+        t.retainedImport = retained
+        t.fileName = TranscribeModel.mediaName(url)
+        let handle: FileHandle?
+        do {
+            handle = retained == nil ? try TranscriptionImport.openIfTemporary(url) : nil
+        } catch {
+            t.errorMessage = "Couldn’t open the temporary file. Drop it again or use Choose File."
+            t.phase = .failed
+            return
+        }
         t.selectedLocale = locale
         t.phase = .running
 
         transcriptionTask = Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, t.runID == runID, !Task.isCancelled else {
+                try? handle?.close()
+                return
+            }
             do {
+                if let handle {
+                    t.statusText = "Preparing imported audio…"
+                    let media = try await TranscriptionImport.prepare(handle, original: url)
+                    guard t.runID == runID, !Task.isCancelled else { return }
+                    t.retainedImport = media
+                    t.currentURL = media.url
+                    t.statusText = ""
+                }
+                guard t.runID == runID, !Task.isCancelled, let input = t.currentURL else { return }
                 let result = try await self.transcriber.transcribe(
-                    url, locale: locale,
+                    input, locale: locale,
                     vocabulary: TranscribeModel.parsedVocabulary(t.vocabulary),
                     progress: { fraction in
                         if t.runID == runID { t.progress = fraction }
@@ -916,7 +941,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 t.rawWords = result.words
                 if t.isMeeting {
                     t.voices = result.voices
-                    t.setSpeakers(MeetingDocument(url).resolvedNames(for: result.voices))
+                    t.setSpeakers(t.currentDocument?.resolvedNames(for: result.voices) ?? MeetingSpeakers())
                 } else {
                     t.rebuildTranscript()
                 }
@@ -927,14 +952,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 }
                 t.onSaveToDownloads = { [weak self] in
                     guard let self else { return }
-                    let base = url.deletingPathExtension().lastPathComponent
+                    let base = TranscribeModel.mediaName(url)
                     if let txt = self.writeToDownloads(self.transcribeModel.transcript, baseName: base, ext: "txt") {
                         NSWorkspace.shared.activateFileViewerSelecting([txt])
                     }
                 }
                 t.onSaveSubtitles = { [weak self] in
                     guard let self else { return }
-                    let base = url.deletingPathExtension().lastPathComponent
+                    let base = TranscribeModel.mediaName(url)
                     if let file = self.writeToDownloads(self.transcribeModel.subtitles, baseName: base, ext: "srt") {
                         NSWorkspace.shared.activateFileViewerSelecting([file])
                     }

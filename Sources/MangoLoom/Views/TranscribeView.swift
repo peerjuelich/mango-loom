@@ -36,6 +36,14 @@ final class TranscribeModel: ObservableObject {
     }
 
     var currentURL: URL?
+    var retainedImport: TranscriptionImport?
+    @Published private(set) var savedTranscript: URL?
+
+    var currentDocument: MeetingDocument? {
+        guard let currentURL else { return nil }
+        return MeetingDocument(currentURL, importID: retainedImport?.contentID)
+    }
+
     private(set) var runID = UUID()
     var rawSubtitles = ""
     var subtitles: String {
@@ -70,6 +78,8 @@ final class TranscribeModel: ObservableObject {
         runID = UUID()
         fileName = ""
         currentURL = nil
+        retainedImport = nil
+        savedTranscript = nil
         selectedLocale = nil
         speakers = MeetingSpeakers()
         voices = [:]
@@ -116,9 +126,11 @@ final class TranscribeModel: ObservableObject {
     func renameSpeakers(_ names: MeetingSpeakers) throws {
         guard let movie = currentURL, isMeeting, names.valid(for: VoiceSample.examples(rawWords).map(\.role)) else { throw MeetingDocument.RenameError() }
         let result = Transcriber.meetingTranscript(rawWords)
-        let file = try Self.saveMeetingTranscript(result, for: movie, corrections: corrections, names: names)
+        let file = try Self.saveMeetingTranscript(result, for: movie, corrections: corrections, names: names,
+                                                  document: currentDocument)
+        savedTranscript = file
         setSpeakers(names)
-        onMeetingSaved?(movie, file)
+        if retainedImport == nil { onMeetingSaved?(movie, file) }
     }
 
     func rebuildTranscript() {
@@ -138,12 +150,18 @@ final class TranscribeModel: ObservableObject {
     }
 
     static func meetingTranscriptURL(for movie: URL) -> URL {
-        movie.deletingPathExtension().appendingPathExtension("transcript.txt")
+        movie.deletingLastPathComponent().appendingPathComponent(mediaName(movie) + ".transcript.txt")
+    }
+
+    static func mediaName(_ movie: URL) -> String {
+        let name = movie.deletingPathExtension().lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty || name == "." || name == ".." ? "Recording" : name
     }
 
     static func saveMeetingTranscript(_ transcript: Transcriber.Transcript, for movie: URL,
-                                      corrections: String, names: MeetingSpeakers? = nil) throws -> URL {
-        let document = MeetingDocument(movie)
+                                      corrections: String, names: MeetingSpeakers? = nil,
+                                      document provided: MeetingDocument? = nil) throws -> URL {
+        let document = provided ?? MeetingDocument(movie)
         let labels = names ?? document.resolvedNames(for: transcript.voices)
         let turns = formattedTurns(transcript.words, speakers: labels, corrections: corrections)
         let hours = turns.contains { $0.start >= 3600 }
@@ -362,6 +380,16 @@ struct TranscribePane: View {
                         }
                     }
                 }
+            }
+
+            if let file = model.savedTranscript {
+                Button {
+                    NSWorkspace.shared.activateFileViewerSelecting([file])
+                } label: {
+                    Label("Show \(file.lastPathComponent) in Finder", systemImage: "folder")
+                        .lineLimit(1).truncationMode(.middle)
+                }
+                .buttonStyle(.link).help(file.path)
             }
 
             if preview.failed { Text("Couldn’t play this line. Check the original file.").foregroundStyle(.red) }

@@ -38,7 +38,7 @@ struct MeetingSpeakers: Codable, Equatable {
 }
 
 /// Keep transcript labels, timings and line-to-role mapping in local preferences.
-/// The transcript stays beside the movie. Never overwrite a user-edited copy.
+/// Imported memos use Downloads. Never overwrite a user-edited copy.
 @MainActor
 struct MeetingDocument {
     private struct Saved: Codable {
@@ -47,15 +47,26 @@ struct MeetingDocument {
         let checksum: Data
         let samples: [VoiceSample]?
         let lineRoles: [String]?
+        let inDownloads: Bool?
     }
 
     let movie: URL
     private let defaults: UserDefaults
     private let key: String
 
-    init(_ movie: URL, defaults: UserDefaults = .standard) {
+    private let downloads: URL
+    private let temporary: Bool
+
+    init(_ movie: URL, defaults: UserDefaults = .standard, importID: String? = nil,
+         downloads: URL = RecordingsLibrary.outputFolder) {
+        self.downloads = downloads
+        self.temporary = importID != nil || TranscriptionImport.isProviderURL(movie)
         self.movie = movie
         self.defaults = defaults
+        if let importID {
+            key = "meeting.import." + importID
+            return
+        }
         let values = try? movie.resourceValues(forKeys: [.creationDateKey, .fileSizeKey])
         let identity = "\(movie.standardizedFileURL.path)|\(values?.creationDate?.timeIntervalSince1970 ?? 0)|\(values?.fileSize ?? 0)"
         key = "meeting." + Data(SHA256.hash(data: Data(identity.utf8))).base64EncodedString()
@@ -103,28 +114,52 @@ struct MeetingDocument {
         return clips
     }
 
+    private var preferredFile: URL {
+        let directory = temporary ? downloads : movie.deletingLastPathComponent()
+        return directory.appendingPathComponent(TranscribeModel.meetingTranscriptURL(for: movie).lastPathComponent)
+    }
+
     var file: URL {
-        guard let name = saved?.filename, !name.contains("/"), name.hasSuffix(".txt") else {
-            return TranscribeModel.meetingTranscriptURL(for: movie)
+        guard let record = saved, !record.filename.contains("/"), record.filename.hasSuffix(".txt") else {
+            return preferredFile
         }
-        return movie.deletingLastPathComponent().appendingPathComponent(name)
+        let directory = (temporary || record.inDownloads == true) ? downloads : movie.deletingLastPathComponent()
+        return directory.appendingPathComponent(record.filename)
+    }
+
+    private func persist(_ data: Data, update: Bool) throws -> URL {
+        let existing = saved
+        let previous = file
+        let base = existing?.inDownloads == true ? downloads.appendingPathComponent(preferredFile.lastPathComponent) : preferredFile
+        do {
+            if update, let existing, let old = try? Data(contentsOf: previous),
+               Data(SHA256.hash(data: old)) == existing.checksum {
+                try data.write(to: previous, options: .atomic)
+                return previous
+            }
+            let target = RecordingController.unusedURL(base)
+            try data.write(to: target, options: .withoutOverwriting)
+            return target
+        } catch let error as CocoaError where [.fileWriteNoPermission, .fileWriteVolumeReadOnly,
+                                                .fileNoSuchFile, .fileReadNoPermission].contains(error.code) {
+            // Also handle normal files on read-only media and folders that
+            // disappear between transcription and the speaker edit.
+            let fallback = downloads.appendingPathComponent(base.lastPathComponent)
+            guard fallback.standardizedFileURL != base.standardizedFileURL else { throw error }
+            let target = RecordingController.unusedURL(fallback)
+            try data.write(to: target, options: .withoutOverwriting)
+            return target
+        }
     }
 
     func forget() { defaults.removeObject(forKey: key) }
 
     func write(_ body: String, speakers: MeetingSpeakers, update: Bool, samples: [VoiceSample], lineRoles: [String]) throws -> URL {
         let data = Data(body.utf8)
-        let destination: URL
-        if update, let record = saved, let old = try? Data(contentsOf: file),
-           Data(SHA256.hash(data: old)) == record.checksum {
-            destination = file
-            try data.write(to: destination, options: .atomic)
-        } else {
-            destination = RecordingController.unusedURL(TranscribeModel.meetingTranscriptURL(for: movie))
-            try data.write(to: destination, options: .withoutOverwriting)
-        }
+        let destination = try persist(data, update: update)
         let record = Saved(speakers: speakers, filename: destination.lastPathComponent,
-                           checksum: Data(SHA256.hash(data: data)), samples: samples, lineRoles: lineRoles)
+                           checksum: Data(SHA256.hash(data: data)), samples: samples, lineRoles: lineRoles,
+                           inDownloads: destination.deletingLastPathComponent().standardizedFileURL.path == downloads.standardizedFileURL.path)
         defaults.set(try JSONEncoder().encode(record), forKey: key)
         return destination
     }

@@ -65,6 +65,12 @@ If a language is missing, choose it for a single **Re-transcribe** pass to
 request its model on macOS 26 or later. New recordings always start in
 Automatic. **Names & jargon** and **Auto-corrections** apply to meetings too.
 
+For temporary drops from Voice Memos, Mango Loom keeps a private audio
+copy for playback and retries until you reset Transcribe or quit. Saving
+speaker names puts the transcript in Downloads. Use **Show in Finder** to
+locate it. Dropping the same audio again restores its saved labels. Keep the
+original memo if you want to transcribe it again later.
+
 ### Listen and name speakers
 
 Transcribe a speakerphone recording or a file with several voices. The packaged

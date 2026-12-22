@@ -134,7 +134,19 @@ final class UIRenderTests: XCTestCase {
         transcript.includeTimestamps = true
         transcript.setSpeakers(.init(other: ["Speaker 1": "Me", "Speaker 2": "Timon"]))
         try await render(TranscribePane(model: transcript).frame(width: 560, height: 480), "14-speakers", dir)
-        try await render(SpeakerEditor(names: transcript.speakers, movie: transcript.currentURL, samples: VoiceSample.examples(meeting.words), timeline: meeting.words.map(VoiceSample.init)) { _ in }, "15-names", dir)
+        let preview = meeting.words + [
+            Transcriber.Segment(start: 15, duration: 0.7, text: "Yes", speaker: "Speaker 3"),
+            Transcriber.Segment(start: 17, duration: 3, text: "See you tomorrow", speaker: "Speaker 4")
+        ]
+        let labels = MeetingSpeakers(other: ["Speaker 1": "Me", "Speaker 2": "Timon",
+                                            "Speaker 3": "Me", "Speaker 4": "Timon"])
+        let references = ["Speaker 1": VoicePrint(vector: [1, 0], seconds: 3),
+                          "Speaker 2": VoicePrint(vector: [0, 1], seconds: 4),
+                          "Speaker 4": VoicePrint(vector: [0, 1], seconds: 3)]
+        try await render(SpeakerEditor(names: labels, movie: transcript.currentURL,
+                                       samples: VoiceSample.examples(preview),
+                                       timeline: preview.map(VoiceSample.init),
+                                       voices: references) { _ in }, "15-names", dir)
         let m = AppModel()
         m.cameras = [.init(id: "demo", name: "Test camera")]
         m.selectedCameraID = "demo"

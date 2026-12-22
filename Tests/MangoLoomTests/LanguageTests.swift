@@ -62,7 +62,7 @@ final class LanguageTests: XCTestCase {
         XCTAssertNotEqual(document.file, file)
         XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "Private notes")
         XCTAssertEqual(try String(contentsOf: document.file, encoding: .utf8), model.transcript)
-        XCTAssertFalse(MeetingSpeakers(you: "A", call: "a").valid)
+        XCTAssertTrue(MeetingSpeakers(you: "A", call: "A").valid)
         XCTAssertFalse(MeetingSpeakers(you: "A\nB", call: "Kim").valid)
         model.selectedLocale = .current
         model.reset()

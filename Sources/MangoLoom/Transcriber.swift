@@ -34,7 +34,12 @@ final class Transcriber {
     /// The finished transcription, returned in-memory — nothing is written to
     /// disk unless the caller chooses to save it. `words` are timed against the
     /// source, for timestamped output.
-    struct Transcript { let text: String; let words: [Segment]; let srt: String }
+    struct Transcript {
+        let text: String
+        let words: [Segment]
+        let srt: String
+        var voices: [String: VoicePrint] = [:]
+    }
 
     enum TranscribeError: LocalizedError {
         case notAuthorized, recognizerUnavailable, modelNotInstalled(String)
@@ -92,6 +97,7 @@ final class Transcriber {
             defer { try? FileManager.default.removeItem(at: folder) }
             if tracks.count == 2, try await RecordingAssembler.isMeeting(asset) {
                 var lines: [Segment] = []
+                var voices: [String: VoicePrint] = [:]
                 for (index, track) in tracks.enumerated() {
                     try Task.checkCancellation()
                     let speaker = index == 0 ? "Call" : "You"
@@ -107,6 +113,7 @@ final class Transcriber {
                     let result = try await recognizeFile(url, locale: locale, vocabulary: vocabulary, source: speaker,
                         progress: { progress((Double(index) + $0) / 2) },
                         status: { status($0.isEmpty ? "Transcribing \(speaker)…" : $0) })
+                    voices.merge(result.voices) { _, new in new }
                     let start = range.start.seconds
                     let turns = result.words.first?.speaker != nil ? result.words : Self.turns(result.words)
                     if turns.isEmpty && !result.text.isEmpty {
@@ -119,7 +126,9 @@ final class Transcriber {
                                              language: turn.language, trackIndex: index))
                     }
                 }
-                return Self.meetingTranscript(lines)
+                var meeting = Self.meetingTranscript(lines)
+                meeting.voices = voices
+                return meeting
             }
             // Other multi-track recordings can contain system and microphone
             // sound in unknown order. Include both without guessing speakers.
@@ -156,8 +165,9 @@ final class Transcriber {
         return result
     }
 
-    static func assignVoices(_ transcript: Transcript, spans: [VoiceDetector.Span], source: String?) -> Transcript {
-        guard Set(spans.map(\.voice)).count > 1 else { return transcript }
+    static func assignVoices(_ transcript: Transcript, spans: [VoiceDetector.Span], source: String?,
+                             voices: [Int: VoicePrint] = [:]) -> Transcript {
+        guard !spans.isEmpty else { return transcript }
         var cursor = 0
         var labels: [Int: String] = [:]
         var words = transcript.words
@@ -171,7 +181,15 @@ final class Transcriber {
             if labels[id] == nil { labels[id] = "\(prefix) \(labels.count + 1)" }
             words[i].speaker = labels[id]
         }
-        return labels.count > 1 ? meetingTranscript(turns(words)) : transcript
+        if labels.count == 1, let id = labels.keys.first {
+            guard let voice = voices[id], voice.usable else { return transcript }
+            let role = source ?? "Speaker 1"
+            labels[id] = role
+            for i in words.indices { words[i].speaker = role }
+        }
+        var result = meetingTranscript(turns(words))
+        for (id, label) in labels { result.voices[label] = voices[id] }
+        return result
     }
 
     private func recognizeFile(_ mediaURL: URL, locale: Locale?, vocabulary: [String], source: String? = nil,
@@ -237,14 +255,36 @@ final class Transcriber {
                     try Self.convertAudio(mediaURL, to: audio, format: format)
                 }.value
             }
-            let spans = try await VoiceDetector(folder: speakerModels).detect(audio)
+            let analysis = try await VoiceDetector(folder: speakerModels).detect(audio)
             try Task.checkCancellation()
-            return Self.assignVoices(result, spans: spans, source: source)
+            return Self.assignVoices(result, spans: analysis.spans, source: source, voices: analysis.voices)
         } catch {
             if Task.isCancelled { throw TranscribeError.cancelled }
             Log.write("TRANSCRIBE voice grouping unavailable, retaining source labels")
             return result
         }
+    }
+
+    /// Library-only edits may happen after relaunch. Recompute just the
+    /// selected preview from the original file, never cache unselected voices.
+    func voiceForEnrollment(_ sample: VoiceSample, movie: URL) async throws -> VoicePrint {
+        guard let speakerModels, sample.duration >= 2 else { throw VoiceProfiles.ProfileError.unclear }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("MangoVoice-\(UUID())")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let clip = try await sample.clip(from: movie, example: true)
+        let raw = folder.appendingPathComponent("sample.m4a")
+        let wav = folder.appendingPathComponent("sample.wav")
+        try await Self.exportAudio(from: clip, range: CMTimeRange(start: .zero, duration: clip.duration), to: raw)
+        try await Task.detached(priority: .utility) {
+            let format = AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1)!
+            try Self.convertAudio(raw, to: wav, format: format)
+        }.value
+        let result = try await VoiceDetector(folder: speakerModels).detect(wav)
+        guard Set(result.spans.map(\.voice)).count == 1, let voice = result.voices.values.first,
+              voice.usable else { throw VoiceProfiles.ProfileError.unclear }
+        return voice
     }
 
     /// Free bytes on the volume backing the temp directory, where extracted /

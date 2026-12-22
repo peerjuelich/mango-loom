@@ -1,12 +1,28 @@
 import AVFoundation
 import CoreML
 
-/// Per-recording diarization. No recordings or voice embeddings are retained.
+/// In-memory summary of one detected voice on one audio source.
+struct VoicePrint {
+    let vector: [Float]
+    let seconds: Double
+    var usable: Bool {
+        guard seconds >= 2, !vector.isEmpty, vector.allSatisfy(\.isFinite) else { return false }
+        let lengthSquared = vector.reduce(Float.zero) { $0 + $1 * $1 }
+        return (0.99...1.01).contains(lengthSquared)
+    }
+}
+
+/// Per-recording diarization. Persistence is a separate explicit user action.
 struct VoiceDetector {
     struct Span {
         var start: Double
         var end: Double
         let voice: Int
+    }
+
+    struct Analysis {
+        var spans: [Span] = []
+        var voices: [Int: VoicePrint] = [:]
     }
 
     private struct Cluster {
@@ -38,7 +54,7 @@ struct VoiceDetector {
 
     /// Community-1 uses 10 s of 16 kHz mono audio, with 589 frames of
     /// silence, single-speaker and pairwise overlap probabilities.
-    func detect(_ url: URL) async throws -> [Span] {
+    func detect(_ url: URL) async throws -> Analysis {
         let config = MLModelConfiguration()
         config.computeUnits = .cpuAndGPU
         func load(_ name: String) throws -> MLModel {
@@ -50,7 +66,7 @@ struct VoiceDetector {
         let audio = try AVAudioFile(forReading: url)
         guard audio.processingFormat.sampleRate == 16000, audio.processingFormat.channelCount == 1,
               let buffer = AVAudioPCMBuffer(pcmFormat: audio.processingFormat, frameCapacity: 160000)
-        else { return [] }
+        else { return Analysis() }
         var clusters: [Cluster] = []
         var spans: [Span] = []
         var offset: Int64 = 0
@@ -121,6 +137,39 @@ struct VoiceDetector {
             if final { break }
             offset += 80000
         }
-        return spans.filter { $0.end - $0.start >= 0.15 }
+        let turns = spans.filter { $0.end - $0.start >= 0.15 }
+        // A short padded window and a full conversational window can produce
+        // very different embeddings of the same voice. Give every profile
+        // the same 10-second input, repeating clean speech if necessary.
+        var voices: [Int: VoicePrint] = [:]
+        for (id, parts) in Dictionary(grouping: turns, by: \.voice) {
+            try Task.checkCancellation()
+            let clean = parts.filter { $0.end - $0.start > 0.4 }
+            guard clean.reduce(0.0, { $0 + $1.end - $1.start }) >= 2 else { continue }
+            try autoreleasepool {
+                let input = try MLMultiArray(shape: [1, 1, 160000], dataType: .float32)
+                let data = input.dataPointer.assumingMemoryBound(to: Float.self)
+                var used = 0
+                for part in clean.sorted(by: { $0.end - $0.start > $1.end - $1.start }) {
+                    let count = min(160000 - used, Int((part.end - part.start - 0.08) * 16000))
+                    if count <= 0 { break }
+                    audio.framePosition = Int64((part.start + 0.04) * 16000)
+                    try audio.read(into: buffer, frameCount: AVAudioFrameCount(count))
+                    if let samples = buffer.floatChannelData?[0] {
+                        (data + used).update(from: samples, count: Int(buffer.frameLength))
+                        used += Int(buffer.frameLength)
+                    }
+                }
+                guard used >= 32000 else { return }
+                for i in used..<160000 { data[i] = data[i % used] }
+                let features = try Self.output(frontend, inputs: ["audio": input], key: "fbank_features")
+                let mask = try MLMultiArray(shape: [1,589], dataType: .float32)
+                mask.dataPointer.assumingMemoryBound(to: Float.self).update(repeating: 1, count: 589)
+                let vector = try Self.output(encoder, inputs: ["fbank_features": features, "weights": mask], key: "embedding")
+                let embedding = Self.unit((0..<vector.count).map { vector[$0].floatValue })
+                voices[id] = VoicePrint(vector: embedding, seconds: Double(used) / 16000)
+            }
+        }
+        return Analysis(spans: turns, voices: voices)
     }
 }

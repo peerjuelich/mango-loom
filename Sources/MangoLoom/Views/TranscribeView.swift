@@ -23,6 +23,7 @@ final class TranscribeModel: ObservableObject {
     @Published var availableLocales: [Locale] = []
     @Published var selectedLocale: Locale?
     @Published private(set) var speakers = MeetingSpeakers()
+    var voices: [String: VoicePrint] = [:]
     var isMeeting: Bool { rawWords.contains { $0.speaker != nil } }
     var onMeetingSaved: ((URL, URL) -> Void)?
 
@@ -71,6 +72,7 @@ final class TranscribeModel: ObservableObject {
         currentURL = nil
         selectedLocale = nil
         speakers = MeetingSpeakers()
+        voices = [:]
         rawSubtitles = ""
         onSaveToDownloads = nil
         onSaveSubtitles = nil
@@ -142,7 +144,7 @@ final class TranscribeModel: ObservableObject {
     static func saveMeetingTranscript(_ transcript: Transcriber.Transcript, for movie: URL,
                                       corrections: String, names: MeetingSpeakers? = nil) throws -> URL {
         let document = MeetingDocument(movie)
-        let labels = names ?? document.speakers
+        let labels = names ?? document.resolvedNames(for: transcript.voices)
         let turns = formattedTurns(transcript.words, speakers: labels, corrections: corrections)
         let hours = turns.contains { $0.start >= 3600 }
         let body = turns.map { cue in
@@ -150,7 +152,8 @@ final class TranscribeModel: ObservableObject {
             return "[\(time)] \(cue.speaker ?? "Audio"): \(cue.text)"
         }.joined(separator: "\n")
         return try document.write(body, speakers: labels, update: names != nil,
-                                  samples: VoiceSample.examples(transcript.words))
+                                  samples: VoiceSample.examples(transcript.words),
+                                  lineRoles: transcript.words.map { $0.speaker ?? "Audio" })
     }
 
     /// Second-by-second: every second in which something is said gets its own
@@ -354,7 +357,8 @@ struct TranscribePane: View {
                         .sheet(isPresented: $editingNames) {
                             SpeakerEditor(names: model.speakers, movie: model.currentURL,
                                           samples: VoiceSample.examples(model.rawWords),
-                                          timeline: model.rawWords.map(VoiceSample.init), save: model.renameSpeakers)
+                                          timeline: model.rawWords.map(VoiceSample.init),
+                                          voices: model.voices, save: model.renameSpeakers)
                         }
                     }
                 }

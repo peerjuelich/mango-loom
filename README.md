@@ -73,8 +73,24 @@ within this recording. Click Play beside a line, or open **Name speakers…**
 to hear short examples before assigning names. Meeting previews isolate the
 selected track. On a shared microphone the preview plays the original mix.
 Echo, brief interjections and overlapping voices can confuse grouping. Speaker
-numbers are estimates. Names are local to the recording. Voice embeddings are
-discarded after each pass.
+numbers are estimates. You can give several rows the same name and still
+edit them separately later.
+
+### Remember voices on this Mac
+
+In **Name speakers…**, listen to a clear sample, enter a name, select
+**Remember** for that row and save. Only enroll people who agree. A profile
+stores the name and up to four numerical voice references in the local
+Keychain. Profiles do not contain playable clips or sync via iCloud. The
+original recording and any saved transcript remain separate.
+
+New transcripts, including automatic meeting transcripts, use those names
+when one profile matches clearly. Brief or ambiguous voices keep their source
+or speaker labels. Check automatic guesses before sharing a transcript.
+Changing a label by itself affects only that recording. **Settings → Voice
+profiles** lets you pause matching or forget a profile. Forgetting doesn’t
+rewrite existing transcripts. Re-transcribe an older file if the available
+preview is too short for enrollment.
 
 The first run of build.sh downloads about 21 MB of pinned Core ML assets,
 checks SHA-256 and bundles them for offline use. Set MANGO_MODEL_CACHE to a

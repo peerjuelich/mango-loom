@@ -281,6 +281,10 @@ struct SettingsPane: View {
                     SharingSettingsSection(share: share)
                 }
 
+                group("Voice profiles") {
+                    VoiceProfileSettings()
+                }
+
                 group("Diagnostics") {
                     HStack {
                         Text("Save a report for a specific time range.").foregroundStyle(.secondary)

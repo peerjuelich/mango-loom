@@ -915,7 +915,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 t.rawTranscript = result.text
                 t.rawWords = result.words
                 if t.isMeeting {
-                    t.setSpeakers(MeetingDocument(url).speakers)
+                    t.voices = result.voices
+                    t.setSpeakers(MeetingDocument(url).resolvedNames(for: result.voices))
                 } else {
                     t.rebuildTranscript()
                 }

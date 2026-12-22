@@ -31,13 +31,13 @@ struct MeetingSpeakers: Codable, Equatable {
 
     func valid(for roles: [String]) -> Bool {
         let names = roles.map(label)
-        return Set(names.map { $0.lowercased() }).count == names.count && names.allSatisfy {
+        return names.allSatisfy {
             !$0.isEmpty && $0.count <= 80 && !$0.contains(":") && !$0.contains(where: \.isNewline)
         }
     }
 }
 
-/// Store only the labels, file association and checksum in local preferences.
+/// Keep transcript labels, timings and line-to-role mapping in local preferences.
 /// The transcript stays beside the movie. Never overwrite a user-edited copy.
 @MainActor
 struct MeetingDocument {
@@ -46,6 +46,7 @@ struct MeetingDocument {
         let filename: String
         let checksum: Data
         let samples: [VoiceSample]?
+        let lineRoles: [String]?
     }
 
     let movie: URL
@@ -66,6 +67,20 @@ struct MeetingDocument {
     }
 
     var speakers: MeetingSpeakers { saved?.speakers ?? MeetingSpeakers() }
+
+    /// Explicit per-recording choices always win over future profile matches.
+    func resolvedNames(for voices: [String: VoicePrint], profiles: VoiceProfiles? = nil) -> MeetingSpeakers {
+        if let saved { return saved.speakers }
+        guard !voices.isEmpty, (defaults.object(forKey: "matchVoiceProfiles") as? Bool) != false else {
+            return MeetingSpeakers()
+        }
+        let local = profiles ?? VoiceProfileStore.shared.profiles
+        var names = MeetingSpeakers()
+        for (role, voice) in voices {
+            if let name = local.match(voice) { names.set(role, to: name) }
+        }
+        return names
+    }
 
     var samples: [VoiceSample] {
         if let samples = saved?.samples { return samples }
@@ -97,7 +112,7 @@ struct MeetingDocument {
 
     func forget() { defaults.removeObject(forKey: key) }
 
-    func write(_ body: String, speakers: MeetingSpeakers, update: Bool, samples: [VoiceSample]) throws -> URL {
+    func write(_ body: String, speakers: MeetingSpeakers, update: Bool, samples: [VoiceSample], lineRoles: [String]) throws -> URL {
         let data = Data(body.utf8)
         let destination: URL
         if update, let record = saved, let old = try? Data(contentsOf: file),
@@ -109,7 +124,7 @@ struct MeetingDocument {
             try data.write(to: destination, options: .withoutOverwriting)
         }
         let record = Saved(speakers: speakers, filename: destination.lastPathComponent,
-                           checksum: Data(SHA256.hash(data: data)), samples: samples)
+                           checksum: Data(SHA256.hash(data: data)), samples: samples, lineRoles: lineRoles)
         defaults.set(try JSONEncoder().encode(record), forKey: key)
         return destination
     }
@@ -122,21 +137,31 @@ struct MeetingDocument {
         let roles = clips.isEmpty ? ["Call", "You"] : clips.map(\.role)
         guard names.valid(for: roles) else { throw RenameError() }
         let text = try String(contentsOf: file, encoding: .utf8)
+        // Two voices may share a display name but must stay independently editable.
+        let record = saved
+        let known = record?.checksum == Data(SHA256.hash(data: Data(text.utf8))) ? record?.lineRoles : nil
+        var mapping: [String] = []
         let lines = try text.components(separatedBy: "\n").map { line -> String in
             if line.isEmpty { return line }
             guard let time = line.range(of: #"^\[(?:\d+:)?\d\d:\d\d\] "#, options: .regularExpression) else {
                 throw RenameError()
             }
             let speech = line[time.upperBound...]
-            for role in roles {
-                let prefix = original.label(role) + ": "
-                if speech.hasPrefix(prefix) {
-                    return String(line[time]) + names.label(role) + ": " + speech.dropFirst(prefix.count)
-                }
+            let candidates = roles.filter { speech.hasPrefix(original.label($0) + ": ") }
+            let role: String
+            if let known, mapping.count < known.count, candidates.contains(known[mapping.count]) {
+                role = known[mapping.count]
+            } else if candidates.count == 1, let only = candidates.first {
+                role = only
+            } else {
+                // An outside edit invalidates the stored role order. Don't guess.
+                throw RenameError()
             }
-            throw RenameError()
+            mapping.append(role)
+            let prefix = original.label(role) + ": "
+            return String(line[time]) + names.label(role) + ": " + speech.dropFirst(prefix.count)
         }
-        return try write(lines.joined(separator: "\n"), speakers: names, update: true, samples: clips)
+        return try write(lines.joined(separator: "\n"), speakers: names, update: true, samples: clips, lineRoles: mapping)
     }
 
     struct RenameError: LocalizedError {
@@ -150,7 +175,14 @@ struct SpeakerEditor: View {
     var movie: URL?
     var samples: [VoiceSample] = []
     var timeline: [VoiceSample] = []
+    var voices: [String: VoicePrint] = [:]
     var save: (MeetingSpeakers) throws -> Void
+    @ObservedObject private var store = VoiceProfileStore.shared
+    @AppStorage("matchVoiceProfiles") private var matching = true
+    @State private var selected: Set<String> = []
+    @State private var saving = false
+    @State private var saveTask: Task<Void, Never>?
+
     @StateObject private var preview = VoicePreview()
 
     private var roles: [String] { samples.isEmpty ? ["You", "Call"] : samples.map(\.role) }
@@ -164,12 +196,87 @@ struct SpeakerEditor: View {
         return result
     }
 
+    private var offersProfiles: Bool {
+        !voices.isEmpty || (movie != nil && !samples.isEmpty && VoiceDetector.bundled != nil)
+    }
+
+    private func eligible(_ role: String) -> Bool {
+        if let voice = voices[role] { return voice.usable }
+        return voices.isEmpty && movie != nil && samples.contains { $0.role == role && $0.duration >= 2 }
+    }
+
+    private var canSave: Bool {
+        cleaned.valid(for: roles) && selected.allSatisfy { !roles.contains(cleaned.label($0)) }
+    }
+
+    @ViewBuilder
+    private func profileControl(_ role: String) -> some View {
+        let available = eligible(role)
+        HStack(spacing: 8) {
+            if !store.profiles.names.isEmpty {
+                Menu {
+                    ForEach(store.profiles.names, id: \.self) { name in
+                        Button(name) { names.set(role, to: name) }
+                    }
+                } label: { Image(systemName: "person.crop.circle") }
+                .menuStyle(.borderlessButton).fixedSize().help("Choose a saved name")
+            }
+            if matching, let voice = voices[role], store.profiles.match(voice) == cleaned.label(role),
+               !selected.contains(role) {
+                Label("Matched", systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+                    .help("Matches a saved voice. Edit the name to correct this recording.")
+            } else {
+                Toggle("Remember", isOn: Binding(get: { selected.contains(role) }, set: { on in
+                    if on { selected.insert(role) } else { selected.remove(role) }
+                }))
+                .toggleStyle(.checkbox)
+                .disabled(!available)
+                .help(available ? "Save this voice for future recordings" : "Needs at least two seconds of clear speech")
+            }
+        }
+    }
+
+    private func commit() {
+        let labels = cleaned
+        let requested = selected
+        preview.stop()
+        errorMessage = ""
+        saving = true
+        saveTask = Task { @MainActor in
+            defer { saving = false }
+            var enrollment: [(VoicePrint, String)] = []
+            var savedNames = false
+            do {
+                for role in roles where requested.contains(role) {
+                    let voice: VoicePrint
+                    if let available = voices[role] {
+                        voice = available
+                    } else if let movie, let sample = samples.first(where: { $0.role == role }) {
+                        voice = try await Transcriber().voiceForEnrollment(sample, movie: movie)
+                    } else { throw VoiceProfiles.ProfileError.unclear }
+                    enrollment.append((voice, labels.label(role)))
+                }
+                try Task.checkCancellation()
+                try save(labels)
+                savedNames = true
+                if !enrollment.isEmpty {
+                    try store.update { profiles in
+                        for (voice, name) in enrollment { try profiles.remember(voice, as: name) }
+                    }
+                }
+                dismiss()
+            } catch {
+                guard !Task.isCancelled else { return }
+                errorMessage = (savedNames ? "Names saved for this recording. Profiles unchanged. " : "") + error.localizedDescription
+            }
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Name speakers").font(.title2.bold())
-            Text(samples.isEmpty ? "These names apply only to this recording." :
-                 timeline.isEmpty ? "Listen to each voice, then type a name for this recording." :
-                 "Play a sample or click a highlighted section to hear that part. Names apply to this recording.")
+            Text("Play a sample to check each voice. Give split rows the same name if they belong to one person.")
                 .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             ScrollView {
                 let length = timeline.map { $0.start + $0.duration }.max() ?? 0
@@ -184,6 +291,8 @@ struct SpeakerEditor: View {
                             Text(role == "You" ? "Your microphone" : role == "Call" ? "Call audio" : role)
                             TextField(role, text: Binding(get: { names.label(role) },
                                                          set: { names.set(role, to: $0) }))
+                                .frame(minWidth: 140)
+                            if offersProfiles { profileControl(role) }
                         }
                         if let movie, !timeline.isEmpty {
                             VoiceTimeline(lines: timeline.filter { $0.role == role }, duration: length,
@@ -195,25 +304,34 @@ struct SpeakerEditor: View {
             .frame(height: min(300, CGFloat(roles.count * (timeline.isEmpty ? 42 : 69))))
             .textFieldStyle(.roundedBorder)
             if preview.failed { Text("Couldn’t play this line. Check the original file.").foregroundStyle(.red) }
+            if offersProfiles {
+                Label("Remember saves a voice profile in this Mac’s Keychain for future recordings. Only save voices with permission.",
+                      systemImage: "lock.fill")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                if roles.contains(where: { !eligible($0) }) {
+                    Text("Short or unclear voices can be named for this recording only.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
             if !cleaned.valid(for: roles) {
-                Text("Use distinct names of 1–80 characters, without colons or line breaks.").font(.caption)
+                Text("Use 1–80 characters per name, without colons or line breaks.").font(.caption)
+            } else if !canSave {
+                Text("Enter a name for every voice you want to remember.").font(.caption)
             }
             if !errorMessage.isEmpty {
                 Text(errorMessage).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
             }
             HStack {
-                Button("Reset names") { names = MeetingSpeakers() }
+                Button("Reset names") { names = MeetingSpeakers(); selected = [] }
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Save") {
-                    do {
-                        try save(cleaned)
-                        dismiss()
-                    } catch { errorMessage = error.localizedDescription }
-                }.keyboardShortcut(.defaultAction).disabled(!cleaned.valid(for: roles))
+                Button(saving ? "Saving…" : "Save", action: commit)
+                    .keyboardShortcut(.defaultAction).disabled(!canSave)
             }
         }
-        .padding(24).frame(width: 490)
-        .onDisappear { preview.stop() }
+        .disabled(saving)
+        .interactiveDismissDisabled(saving)
+        .padding(24).frame(width: offersProfiles ? 625 : 490)
+        .onDisappear { preview.stop(); saveTask?.cancel() }
     }
 }

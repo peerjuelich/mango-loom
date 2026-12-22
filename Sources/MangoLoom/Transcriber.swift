@@ -245,7 +245,7 @@ final class Transcriber {
         guard !passes.isEmpty else { throw failure ?? TranscribeError.recognizerUnavailable }
         let result = try await Self.multilingual(passes)
         defer { status(""); progress(1) }
-        guard let speakerModels, !result.words.isEmpty else { return result }
+        guard let speakerModels else { return result }
         status("Finding speakers…")
         do {
             let audio = folder.appendingPathComponent("16000.0-1.wav")
@@ -257,7 +257,15 @@ final class Transcriber {
             }
             let analysis = try await VoiceDetector(folder: speakerModels).detect(audio)
             try Task.checkCancellation()
-            return Self.assignVoices(result, spans: analysis.spans, source: source, voices: analysis.voices)
+            let gaps = Self.missingSpeech(in: analysis.spans, words: result.words)
+            var checked = result
+            if !gaps.isEmpty {
+                status("Checking missed speech…")
+                checked = try await recoverSpeech(in: audio, gaps: gaps, transcript: result,
+                                                  languages: languages, vocabulary: vocabulary)
+                try Task.checkCancellation()
+            }
+            return Self.assignVoices(checked, spans: analysis.spans, source: source, voices: analysis.voices)
         } catch {
             if Task.isCancelled { throw TranscribeError.cancelled }
             Log.write("TRANSCRIBE voice grouping unavailable, retaining source labels")
@@ -379,7 +387,13 @@ final class Transcriber {
         }
 
         let audioFile = try AVAudioFile(forReading: audioURL)
+        return try await analyze(audioFile, duration: duration, transcriber: transcriber,
+                                 analyzer: analyzer, locale: locale, progress: progress)
+    }
 
+    @available(macOS 26, *)
+    func analyze(_ audioFile: AVAudioFile, duration: Double, transcriber: SpeechTranscriber,
+                 analyzer: SpeechAnalyzer, locale: Locale, progress: @escaping (Double) -> Void) async throws -> Transcript {
         let collector = Task { () throws -> (segments: [Segment], words: [Segment]) in
             var segs: [Segment] = []
             var words: [Segment] = []
@@ -689,7 +703,8 @@ final class Transcriber {
             words = []
         }
         for seg in segments {
-            if let last = words.last, last.language != seg.language || seg.start - (last.start + last.duration) > 0.8 { flush() }
+            if let last = words.last, last.language != seg.language || seg.start - (last.start + last.duration) > 0.8
+                || seg.text == unclearSpeech || last.text == unclearSpeech { flush() }
             words.append(seg)
             if words.count >= 15 || ".!?。！？".contains(seg.text.last ?? " ") { flush() }
         }

@@ -51,6 +51,10 @@ extension Transcriber {
             try Task.checkCancellation()
             return phraseScores(track)
         }
+        // A recognizer can stretch one uncertain token over several seconds
+        // of speech it didn't understand. Don't let duration alone make that
+        // language win or mask a gap between two confident phrases.
+        let anchored = tracks.contains { $0.contains { $0.confidence >= 0.7 } }
         let count = tracks.count
         let ticks = 10.0
         let end = tracks.compactMap { $0.last }.map { $0.start + $0.duration }.max() ?? 0
@@ -75,8 +79,10 @@ extension Transcriber {
                 previous[tick * count + i] = source
                 scores[i] = max(scores[i], switching)
                 if cursor[i] < words.count, words[cursor[i]].start <= time {
-                    // A missing recognition is weaker evidence than a low-confidence word.
-                    scores[i] += evidence[i][cursor[i]]
+                    let word = words[cursor[i]]
+                    if !anchored || word.confidence >= 0.5 {
+                        scores[i] += evidence[i][cursor[i]]
+                    }
                 }
             }
             best = scores.indices.max { scores[$0] < scores[$1] } ?? 0

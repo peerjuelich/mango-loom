@@ -6,6 +6,14 @@ final class VoiceProfileTests: XCTestCase {
     private let first = VoicePrint(vector: [1, 0, 0], seconds: 4)
     private let second = VoicePrint(vector: [0, 1, 0], seconds: 5)
 
+    func testPreviewProfilesStayInMemory() throws {
+        let store = VoiceProfileStore(keychain: nil)
+        try store.update { try $0.remember(first, as: "Example") }
+        store.reload()
+        XCTAssertEqual(store.profiles.names, ["Example"])
+        XCTAssertTrue(VoiceProfileStore(keychain: nil).profiles.names.isEmpty)
+    }
+
     func testRejectsUnclearAndAmbiguousVoices() throws {
         var profiles = VoiceProfiles()
         try profiles.remember(first, as: "Alex")

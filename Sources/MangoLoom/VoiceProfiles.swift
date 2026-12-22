@@ -111,17 +111,21 @@ struct VoiceKeychain {
 
 @MainActor
 final class VoiceProfileStore: ObservableObject {
-    static let shared = VoiceProfileStore()
+    // Only the packaged app should open the user's voice profiles. Standalone
+    // test runners and previews keep their synthetic profiles in memory.
+    static let shared = VoiceProfileStore(keychain:
+        Bundle.main.bundleIdentifier == "com.mangoloom.recorder" ? VoiceKeychain() : nil)
     @Published private(set) var profiles = VoiceProfiles()
     @Published private(set) var unavailable = false
-    private let keychain: VoiceKeychain
+    private let keychain: VoiceKeychain?
 
-    init(keychain: VoiceKeychain = VoiceKeychain()) {
+    init(keychain: VoiceKeychain?) {
         self.keychain = keychain
         reload()
     }
 
     func reload() {
+        guard let keychain else { return }
         do {
             profiles = try keychain.load()
             unavailable = false
@@ -132,9 +136,9 @@ final class VoiceProfileStore: ObservableObject {
     }
 
     func update(_ change: (inout VoiceProfiles) throws -> Void) throws {
-        var next = try keychain.load()
+        var next = try keychain?.load() ?? profiles
         try change(&next)
-        try keychain.save(next)
+        try keychain?.save(next)
         profiles = next
         unavailable = false
     }

@@ -71,6 +71,11 @@ speaker names puts the transcript in Downloads. Use **Show in Finder** to
 locate it. Dropping the same audio again restores its saved labels. Keep the
 original memo if you want to transcribe it again later.
 
+The packaged app compares detected speech with the transcript. On macOS
+26 or later it retries missed passages locally. If a gap remains, look for
+**[Unclear speech]** and play the line to check the audio. Very brief replies,
+overlapping voices and words recognized incorrectly can still be missed.
+
 ### Listen and name speakers
 
 Transcribe a speakerphone recording or a file with several voices. The packaged

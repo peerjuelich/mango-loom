@@ -182,7 +182,7 @@ struct LibraryPane: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .sheet(item: $editingMeeting) { recording in
             let document = MeetingDocument(recording.url)
-            SpeakerEditor(names: document.speakers) { names in
+            SpeakerEditor(names: document.speakers, movie: recording.url, samples: document.samples) { names in
                 let file = try document.rename(to: names)
                 library.meetingTranscripts[recording.url] = file
                 library.onSpeakersChanged?(recording.url, names)

@@ -112,7 +112,7 @@ final class TranscribeModel: ObservableObject {
     }
 
     func renameSpeakers(_ names: MeetingSpeakers) throws {
-        guard let movie = currentURL, isMeeting, names.valid else { throw MeetingDocument.RenameError() }
+        guard let movie = currentURL, isMeeting, names.valid(for: VoiceSample.examples(rawWords).map(\.role)) else { throw MeetingDocument.RenameError() }
         let result = Transcriber.meetingTranscript(rawWords)
         let file = try Self.saveMeetingTranscript(result, for: movie, corrections: corrections, names: names)
         setSpeakers(names)
@@ -149,7 +149,8 @@ final class TranscribeModel: ObservableObject {
             let time = stamp(cue.start, hours: hours)
             return "[\(time)] \(cue.speaker ?? "Audio"): \(cue.text)"
         }.joined(separator: "\n")
-        return try document.write(body, speakers: labels, update: names != nil)
+        return try document.write(body, speakers: labels, update: names != nil,
+                                  samples: VoiceSample.examples(transcript.words))
     }
 
     /// Second-by-second: every second in which something is said gets its own
@@ -210,6 +211,7 @@ final class TranscribeModel: ObservableObject {
 struct TranscribePane: View {
     @ObservedObject var model: TranscribeModel
     @State private var editingNames = false
+    @StateObject private var preview = VoicePreview()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -230,6 +232,8 @@ struct TranscribePane: View {
 
             Spacer(minLength: 0)
         }
+        .onDisappear { preview.stop() }
+        .onChange(of: model.runID) { _, _ in preview.stop() }
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
@@ -275,7 +279,7 @@ struct TranscribePane: View {
     private var runningView: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(model.fileName).font(.headline).lineLimit(1)
-            if model.statusText.isEmpty || model.statusText.hasPrefix("Transcribing") {
+            if !model.statusText.hasPrefix("Downloading") {
                 ProgressView(value: model.progress)
                 HStack(spacing: 6) {
                     Image(systemName: "lock.shield.fill").foregroundStyle(.green)
@@ -344,19 +348,29 @@ struct TranscribePane: View {
                         .font(.callout).foregroundStyle(.secondary).lineLimit(1)
                     Spacer()
                     if model.isMeeting {
-                        Button { editingNames = true } label: {
+                        Button { preview.stop(); editingNames = true } label: {
                             Label("Name speakers…", systemImage: "person.2")
                         }
                         .sheet(isPresented: $editingNames) {
-                            SpeakerEditor(names: model.speakers, save: model.renameSpeakers)
+                            SpeakerEditor(names: model.speakers, movie: model.currentURL,
+                                          samples: VoiceSample.examples(model.rawWords),
+                                          timeline: model.rawWords.map(VoiceSample.init), save: model.renameSpeakers)
                         }
                     }
                 }
             }
 
+            if preview.failed { Text("Couldn’t play this line. Check the original file.").foregroundStyle(.red) }
+
             // Transcript reading card
             ScrollView {
-                transcriptText
+                Group {
+                    if model.isMeeting, let url = model.currentURL {
+                        playableLines(url)
+                    } else {
+                        transcriptText
+                    }
+                }
                     .font(.system(size: 15))
                     .lineSpacing(7)
                     .textSelection(.enabled)
@@ -429,6 +443,25 @@ struct TranscribePane: View {
                 .padding(.top, 4)
             } label: {
                 Label("Names & jargon", systemImage: "person.text.rectangle").font(.caption)
+            }
+        }
+    }
+
+    private func playableLines(_ url: URL) -> some View {
+        LazyVStack(alignment: .leading, spacing: 14) {
+            ForEach(model.rawWords.indices, id: \.self) { i in
+                if model.stampedLines.indices.contains(i) {
+                    let line = model.stampedLines[i]
+                    let sample = VoiceSample(model.rawWords[i])
+                    HStack(alignment: .top, spacing: 8) {
+                        ListenButton(preview: preview, sample: sample, url: url)
+                        if model.includeTimestamps {
+                            Text(line.stamp).font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+                        }
+                        Text(line.text).fixedSize(horizontal: false, vertical: true)
+                            .foregroundStyle(preview.playing == sample ? Color.orange : Color.primary)
+                    }
+                }
             }
         }
     }

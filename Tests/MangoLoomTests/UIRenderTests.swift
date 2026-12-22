@@ -122,16 +122,19 @@ final class UIRenderTests: XCTestCase {
         transcript.phase = .done
         try await render(TranscribePane(model: transcript).frame(width: 560, height: 480), "8-transcript", dir)
         let meeting = Transcriber.meetingTranscript([
-            .init(start: 0, duration: 3, text: "Wir fahren morgen nach Berlin.", speaker: "You", language: "de"),
-            .init(start: 2, duration: 3, text: "I’ll book the tickets.", speaker: "Call", language: "en")
+            .init(start: 0, duration: 3, text: "Wir fahren morgen nach Berlin.", speaker: "Speaker 1", language: "de"),
+            .init(start: 4, duration: 3, text: "I’ll book the tickets.", speaker: "Speaker 2", language: "en"),
+            .init(start: 8, duration: 3, text: "Danke, bis morgen!", speaker: "Speaker 1", language: "de"),
+            .init(start: 12, duration: 2, text: "See you there.", speaker: "Speaker 2", language: "en")
         ])
+        transcript.currentURL = URL(fileURLWithPath: "/tmp/preview.mov")
         transcript.rawWords = meeting.words
         transcript.rawSubtitles = meeting.srt
         transcript.rawTranscript = meeting.text
         transcript.includeTimestamps = true
-        transcript.setSpeakers(.init(you: "Sam", call: "Éva"))
+        transcript.setSpeakers(.init(other: ["Speaker 1": "Me", "Speaker 2": "Timon"]))
         try await render(TranscribePane(model: transcript).frame(width: 560, height: 480), "14-speakers", dir)
-        try await render(SpeakerEditor(names: transcript.speakers) { _ in }, "15-names", dir)
+        try await render(SpeakerEditor(names: transcript.speakers, movie: transcript.currentURL, samples: VoiceSample.examples(meeting.words), timeline: meeting.words.map(VoiceSample.init)) { _ in }, "15-names", dir)
         let m = AppModel()
         m.cameras = [.init(id: "demo", name: "Test camera")]
         m.selectedCameraID = "demo"

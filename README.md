@@ -41,7 +41,7 @@ recording. Use headphones to reduce echo and mute unrelated apps.
 
 The original movie keeps two audio tracks. **You** comes from your microphone.
 **Call** includes everything playing on your Mac, including other apps and
-notifications. Everyone on the far end shares that label. Both tracks can
+notifications. When distinct voices are detected on either track, Mango Loom numbers them. Both tracks can
 contain speech at the same time.
 
 After saving, Mango Loom transcribes each track independently. Check progress
@@ -64,6 +64,23 @@ longer, and short phrases, noise and accents can lead to incorrect switches.
 If a language is missing, choose it for a single **Re-transcribe** pass to
 request its model on macOS 26 or later. New recordings always start in
 Automatic. **Names & jargon** and **Auto-corrections** apply to meetings too.
+
+### Listen and name speakers
+
+Transcribe a speakerphone recording or a file with several voices. The packaged
+app looks for distinct voices on each audio source and labels returning voices
+within this recording. Click Play beside a line, or open **Name speakers…**
+to hear short examples before assigning names. Meeting previews isolate the
+selected track. On a shared microphone the preview plays the original mix.
+Echo, brief interjections and overlapping voices can confuse grouping. Speaker
+numbers are estimates. Names are local to the recording. Voice embeddings are
+discarded after each pass.
+
+The first run of build.sh downloads about 21 MB of pinned Core ML assets,
+checks SHA-256 and bundles them for offline use. Set MANGO_MODEL_CACHE to a
+previously prepared cache directory for offline builds. Plain SwiftPM builds
+and builds with MANGO_SKIP_VOICE_MODELS=1 retain track labels and playback
+without voice grouping. See [third-party notices](THIRD_PARTY_NOTICES.md).
 
 ### Library and sharing
 

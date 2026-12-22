@@ -35,6 +35,10 @@ if [ ! -f build-assets/AppIcon.icns ]; then
     ./packaging/make-icon.sh
 fi
 cp build-assets/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+if [[ "${MANGO_SKIP_VOICE_MODELS:-0}" != 1 ]]; then
+    /bin/bash packaging/speaker-models.sh "$APP/Contents/Resources/SpeakerModels"
+    cp THIRD_PARTY_NOTICES.md "$APP/Contents/Resources/"
+fi
 
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

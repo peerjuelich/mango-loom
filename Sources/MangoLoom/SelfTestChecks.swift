@@ -49,8 +49,7 @@ enum SelfTestChecks {
 
         // 4. On-device transcription of what was said.
         do {
-            let locale = Locale(identifier: UserDefaults.standard.string(forKey: "transcribeLocaleID") ?? Locale.current.identifier)
-            let t = try await Transcriber().transcribe(recording, locale: locale, progress: { _ in })
+            let t = try await Transcriber().transcribe(recording, progress: { _ in })
             lines.append("transcribe: PASS — \(t.words.count) word(s): “\(t.text.prefix(120))”")
         } catch {
             lines.append("transcribe: FAIL — \(error.localizedDescription)")

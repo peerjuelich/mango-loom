@@ -147,8 +147,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func wireTranscribeSection() {
         transcribeModel.availableLocales = Transcriber.supportedLocales()
-        let savedID = UserDefaults.standard.string(forKey: "transcribeLocaleID") ?? Locale.current.identifier
-        transcribeModel.selectedLocale = Self.matchLocale(savedID, in: transcribeModel.availableLocales)
+        transcribeModel.onMeetingSaved = { [weak self] movie, file in
+            self?.library.meetingTranscripts[movie] = file
+            self?.library.meetingStatus[movie] = "Meeting transcript saved."
+        }
+        library.onSpeakersChanged = { [weak self] movie, speakers in
+            guard let t = self?.transcribeModel, t.currentURL == movie else { return }
+            t.setSpeakers(speakers)
+        }
         transcribeModel.corrections = UserDefaults.standard.string(forKey: "transcribeCorrections")
             ?? "NADN = n8n\nNHN = n8n"
         transcribeModel.onCorrectionsChanged = { text in
@@ -165,17 +171,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         transcribeModel.onPickFile = { [weak self] in self?.importMediaAndTranscribe() }
         transcribeModel.onStart = { [weak self] url, locale in self?.transcribe(url, locale: locale) }
         transcribeModel.onCancel = { [weak self] in self?.transcriptionTask?.cancel() }
-    }
-
-    /// Resolve a locale identifier to an actual member of `list` (matching by
-    /// BCP-47, e.g. "en_US" → "en-US"), so the language picker always shows the
-    /// selection instead of appearing blank.
-    private static func matchLocale(_ id: String, in list: [Locale]) -> Locale {
-        let want = Locale(identifier: id).identifier(.bcp47)
-        if let m = list.first(where: { $0.identifier(.bcp47) == want }) { return m }
-        let lang = Locale(identifier: id).language.languageCode?.identifier
-        if let lang, let m = list.first(where: { $0.language.languageCode?.identifier == lang }) { return m }
-        return list.first(where: { $0.language.languageCode?.identifier == "en" }) ?? list.first ?? Locale(identifier: id)
     }
 
     // MARK: Updates
@@ -852,7 +847,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// Background meeting jobs leave the user's open Transcribe pane alone.
     private func documentMeeting(_ url: URL) {
         let previous = meetingQueue
-        let locale = transcribeModel.selectedLocale
         let vocabulary = TranscribeModel.parsedVocabulary(transcribeModel.vocabulary)
         let corrections = transcribeModel.corrections
         library.meetingStatus[url] = "Preparing meeting transcript…"
@@ -875,12 +869,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     library.meetingStatus[url] = "The two audio sources could not be combined. Check the saved clips in Downloads."
                     return
                 }
-                let result = try await Transcriber().transcribe(url, locale: locale, vocabulary: vocabulary,
+                let result = try await Transcriber().transcribe(url, vocabulary: vocabulary,
                     progress: { [weak self] value in
                         self?.library.meetingStatus[url] = "Transcribing meeting… \(Int(value * 100))%"
                     })
                 guard !result.words.isEmpty else {
-                    library.meetingStatus[url] = "No speech detected. Check the language in Transcribe."
+                    library.meetingStatus[url] = "No speech detected. Check the audio or retry in Transcribe."
                     return
                 }
                 let file = try TranscribeModel.saveMeetingTranscript(result, for: url, corrections: corrections)
@@ -892,19 +886,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    private func transcribe(_ url: URL) {
-        let saved = UserDefaults.standard.string(forKey: "transcribeLocaleID")
-        transcribe(url, locale: Locale(identifier: saved ?? Locale.current.identifier))
-    }
-
-    /// Transcribe `url` in a specific spoken language, driving the inline
-    /// Transcribe section of the main window. The language is remembered so the
-    /// next run defaults to it; the section's picker lets the user switch language
-    /// and re-transcribe (the cure for wrong-language garbage output).
-    private func transcribe(_ url: URL, locale rawLocale: Locale) {
-        let locale = Self.matchLocale(rawLocale.identifier, in: transcribeModel.availableLocales)
+    /// A single-language retry only applies to this run. New files and meetings always start on Automatic.
+    private func transcribe(_ url: URL, locale: Locale? = nil) {
         transcriptionTask?.cancel()
-        UserDefaults.standard.set(locale.identifier, forKey: "transcribeLocaleID")
         showTranscribeSection()
 
         let t = transcribeModel
@@ -930,7 +914,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 t.rawSubtitles = result.srt
                 t.rawTranscript = result.text
                 t.rawWords = result.words
-                t.rebuildTranscript()
+                if t.isMeeting {
+                    t.setSpeakers(MeetingDocument(url).speakers)
+                } else {
+                    t.rebuildTranscript()
+                }
                 t.onCopy = { [weak self] in
                     guard let self else { return }
                     NSPasteboard.general.clearContents()
@@ -962,7 +950,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func deleteRecording(_ url: URL) {
-        try? FileManager.default.trashItem(at: url, resultingItemURL: nil)
+        let document = MeetingDocument(url)
+        if (try? FileManager.default.trashItem(at: url, resultingItemURL: nil)) != nil {
+            document.forget()
+        }
         library.refresh()
     }
 

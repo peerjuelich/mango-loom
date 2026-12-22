@@ -21,14 +21,26 @@ final class TranscribeModel: ObservableObject {
     @Published var errorMessage = ""
     @Published var copied = false
     @Published var availableLocales: [Locale] = []
-    @Published var selectedLocale: Locale = .current
+    @Published var selectedLocale: Locale?
+    @Published private(set) var speakers = MeetingSpeakers()
+    var isMeeting: Bool { rawWords.contains { $0.speaker != nil } }
+    var onMeetingSaved: ((URL, URL) -> Void)?
+
+    var detectedLanguages: String {
+        var seen = Set<String>()
+        return rawWords.compactMap { word -> String? in
+            guard let code = word.language, seen.insert(code).inserted else { return nil }
+            return Locale.current.localizedString(forLanguageCode: code) ?? code
+        }.joined(separator: " · ")
+    }
 
     var currentURL: URL?
     private(set) var runID = UUID()
     var rawSubtitles = ""
     var subtitles: String {
         // Apply corrections only to cue body lines, never IDs or timing.
-        rawSubtitles.components(separatedBy: "\n\n").map { cue in
+        if isMeeting { return Transcriber.meetingTranscript(displayTurns).srt }
+        return rawSubtitles.components(separatedBy: "\n\n").map { cue in
             let lines = cue.components(separatedBy: "\n")
             guard lines.count >= 3 else { return cue }
             return (Array(lines.prefix(2)) + lines.dropFirst(2).map {
@@ -39,7 +51,7 @@ final class TranscribeModel: ObservableObject {
 
     // Wired by AppDelegate.
     var onPickFile: (() -> Void)?
-    var onStart: ((URL, Locale) -> Void)?   // transcribe a file in a language
+    var onStart: ((URL, Locale?) -> Void)?   // transcribe a file in a language
     var onCancel: (() -> Void)?
     var onCopy: (() -> Void)?
     var onSaveToDownloads: (() -> Void)?
@@ -57,6 +69,8 @@ final class TranscribeModel: ObservableObject {
         runID = UUID()
         fileName = ""
         currentURL = nil
+        selectedLocale = nil
+        speakers = MeetingSpeakers()
         rawSubtitles = ""
         onSaveToDownloads = nil
         onSaveSubtitles = nil
@@ -79,16 +93,43 @@ final class TranscribeModel: ObservableObject {
         onTimestampsChanged?(includeTimestamps)
     }
 
-    /// Rebuild the shown/copied/saved text from the raw output — plain, or one
-    /// timestamped line per second of speech — with the correction rules applied.
+    private var displayTurns: [Transcriber.Segment] {
+        Self.formattedTurns(rawWords, speakers: speakers, corrections: corrections)
+    }
+
+    private static func formattedTurns(_ words: [Transcriber.Segment], speakers: MeetingSpeakers,
+                                       corrections: String) -> [Transcriber.Segment] {
+        words.map { cue in
+            .init(start: cue.start, duration: cue.duration, text: corrected(cue.text, with: corrections),
+                  speaker: cue.speaker.map(speakers.label), language: cue.language)
+        }
+    }
+
+    func setSpeakers(_ value: MeetingSpeakers) {
+        speakers = value
+        copied = false
+        rebuildTranscript()
+    }
+
+    func renameSpeakers(_ names: MeetingSpeakers) throws {
+        guard let movie = currentURL, isMeeting, names.valid else { throw MeetingDocument.RenameError() }
+        let result = Transcriber.meetingTranscript(rawWords)
+        let file = try Self.saveMeetingTranscript(result, for: movie, corrections: corrections, names: names)
+        setSpeakers(names)
+        onMeetingSaved?(movie, file)
+    }
+
     func rebuildTranscript() {
-        let lines = Self.secondLines(from: rawWords)
+        let meeting = isMeeting
+        let lines = Self.secondLines(from: meeting ? displayTurns : rawWords)
         let hours = (lines.last?.start ?? 0) >= 3600
         stampedLines = lines.map {
-            (Self.stamp($0.start, hours: hours), Self.corrected($0.text, with: corrections))
+            (Self.stamp($0.start, hours: hours), meeting ? $0.text : Self.corrected($0.text, with: corrections))
         }
         if includeTimestamps && !stampedLines.isEmpty {
             transcript = stampedLines.map { "[\($0.stamp)] \($0.text)" }.joined(separator: "\n")
+        } else if meeting {
+            transcript = stampedLines.map(\.text).joined(separator: "\n")
         } else {
             transcript = Self.corrected(rawTranscript, with: corrections)
         }
@@ -99,16 +140,16 @@ final class TranscribeModel: ObservableObject {
     }
 
     static func saveMeetingTranscript(_ transcript: Transcriber.Transcript, for movie: URL,
-                                      corrections: String) throws -> URL {
-        let hours = transcript.words.contains { $0.start >= 3600 }
-        let body = transcript.words.map { cue in
+                                      corrections: String, names: MeetingSpeakers? = nil) throws -> URL {
+        let document = MeetingDocument(movie)
+        let labels = names ?? document.speakers
+        let turns = formattedTurns(transcript.words, speakers: labels, corrections: corrections)
+        let hours = turns.contains { $0.start >= 3600 }
+        let body = turns.map { cue in
             let time = stamp(cue.start, hours: hours)
-            let text = corrected(cue.text, with: corrections)
-            return "[\(time)] \(cue.speaker ?? "Audio"): \(text)"
+            return "[\(time)] \(cue.speaker ?? "Audio"): \(cue.text)"
         }.joined(separator: "\n")
-        let file = RecordingController.unusedURL(meetingTranscriptURL(for: movie))
-        try Data(body.utf8).write(to: file, options: .withoutOverwriting)
-        return file
+        return try document.write(body, speakers: labels, update: names != nil)
     }
 
     /// Second-by-second: every second in which something is said gets its own
@@ -165,14 +206,15 @@ final class TranscribeModel: ObservableObject {
 }
 
 /// The Transcribe section of the main window — pick or drop a video/audio file,
-/// choose the spoken language, and get an on-device transcript.
+/// and get an on-device transcript in the languages spoken.
 struct TranscribePane: View {
     @ObservedObject var model: TranscribeModel
+    @State private var editingNames = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             SectionHeader(title: "Transcribe",
-                          subtitle: "On-device · no internet, no cost")
+                          subtitle: "On-device · automatic language detection")
 
             switch model.phase {
             case .idle:    dropZone
@@ -219,11 +261,12 @@ struct TranscribePane: View {
             .frame(height: 220)
             .dropDestination(for: URL.self) { urls, _ in
                 guard let url = urls.first else { return false }
-                model.onStart?(url, model.selectedLocale)
+                model.onStart?(url, nil)
                 return true
             }
 
-            languageBar(caption: "Pick the language spoken in the file.")
+            Label("Follows language changes using speech models on this Mac.", systemImage: "globe")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -232,11 +275,12 @@ struct TranscribePane: View {
     private var runningView: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(model.fileName).font(.headline).lineLimit(1)
-            if model.statusText.isEmpty {
+            if model.statusText.isEmpty || model.statusText.hasPrefix("Transcribing") {
                 ProgressView(value: model.progress)
                 HStack(spacing: 6) {
                     Image(systemName: "lock.shield.fill").foregroundStyle(.green)
-                    Text("Transcribing on your Mac — \(Int(model.progress * 100))%")
+                    let activity = model.statusText.isEmpty ? "Transcribing on your Mac" : model.statusText
+                    Text("\(activity) — \(Int(model.progress * 100))%")
                     Spacer()
                     Button("Cancel") { model.cancel() }.buttonStyle(.link)
                 }
@@ -264,7 +308,7 @@ struct TranscribePane: View {
                 Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.yellow)
                 Text(model.errorMessage).fixedSize(horizontal: false, vertical: true)
             }
-            languageBar(caption: "Wrong language? Pick it and try again.")
+            languageBar(caption: "Retry automatically or choose a single language.")
             Button("Start over") { model.reset() }.buttonStyle(.link)
         }
         .padding(18)
@@ -292,6 +336,22 @@ struct TranscribePane: View {
                 .onChange(of: model.includeTimestamps) { _, _ in model.timestampsToggled() }
                 Button { model.reset() } label: { Label("New", systemImage: "plus") }
                     .buttonStyle(.bordered).controlSize(.large)
+            }
+
+            if model.isMeeting || !model.detectedLanguages.isEmpty {
+                HStack {
+                    Label(model.detectedLanguages, systemImage: "globe")
+                        .font(.callout).foregroundStyle(.secondary).lineLimit(1)
+                    Spacer()
+                    if model.isMeeting {
+                        Button { editingNames = true } label: {
+                            Label("Name speakers…", systemImage: "person.2")
+                        }
+                        .sheet(isPresented: $editingNames) {
+                            SpeakerEditor(names: model.speakers, save: model.renameSpeakers)
+                        }
+                    }
+                }
             }
 
             // Transcript reading card
@@ -331,21 +391,7 @@ struct TranscribePane: View {
             }
 
             Divider().padding(.top, 2)
-            HStack(spacing: 8) {
-                Image(systemName: "globe").foregroundStyle(.secondary)
-                Picker("", selection: $model.selectedLocale) {
-                    ForEach(model.availableLocales, id: \.identifier) { loc in
-                        Text(Self.languageName(loc)).tag(loc)
-                    }
-                }
-                .labelsHidden().frame(maxWidth: 320)
-                Button {
-                    if let url = model.currentURL { model.onStart?(url, model.selectedLocale) }
-                } label: { Label("Re-transcribe", systemImage: "arrow.clockwise") }
-                .buttonStyle(.bordered)
-                .disabled(model.currentURL == nil)
-                Spacer()
-            }
+            languageBar(caption: nil)
 
             DisclosureGroup {
                 VStack(alignment: .leading, spacing: 6) {
@@ -421,8 +467,9 @@ struct TranscribePane: View {
             HStack(spacing: 8) {
                 Image(systemName: "globe").foregroundStyle(.secondary)
                 Picker("", selection: $model.selectedLocale) {
+                    Text("Automatic").tag(nil as Locale?)
                     ForEach(model.availableLocales, id: \.identifier) { loc in
-                        Text(Self.languageName(loc)).tag(loc)
+                        Text(Self.languageName(loc)).tag(Optional(loc))
                     }
                 }
                 .labelsHidden()

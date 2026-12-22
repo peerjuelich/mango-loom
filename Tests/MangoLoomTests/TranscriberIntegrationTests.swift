@@ -35,9 +35,6 @@ final class TranscriberIntegrationTests: XCTestCase {
 @MainActor
 final class SelfTestChecksTests: XCTestCase {
     func testChecksPassOnARecordingWithSpeech() async throws {
-        let previous = UserDefaults.standard.string(forKey: "transcribeLocaleID")
-        UserDefaults.standard.set("en_US", forKey: "transcribeLocaleID")
-        addTeardownBlock { UserDefaults.standard.set(previous, forKey: "transcribeLocaleID") }
         let rec = try await SyntheticRecording.make(in: makeTempDir())
         let lines = await SelfTestChecks.run(on: rec)
         print(lines.joined(separator: "\n"))

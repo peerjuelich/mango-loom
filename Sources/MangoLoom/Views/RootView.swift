@@ -131,6 +131,7 @@ private struct Thumb: View {
 // MARK: - Library pane (recordings)
 
 struct LibraryPane: View {
+    @State private var editingMeeting: Recording?
     @ObservedObject var library: LibraryModel
     @ObservedObject var saver: MP4SaveController
     @ObservedObject var share: ShareCoordinator
@@ -160,6 +161,7 @@ struct LibraryPane: View {
                                     Text(message).font(.callout).foregroundStyle(.secondary)
                                     Spacer()
                                     if let transcript = library.meetingTranscripts[sel.url] {
+                                        Button("Name speakers…") { editingMeeting = sel }
                                         Button("Show transcript") { library.onReveal?(transcript) }
                                     }
                                 }
@@ -178,6 +180,14 @@ struct LibraryPane: View {
         }
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .sheet(item: $editingMeeting) { recording in
+            let document = MeetingDocument(recording.url)
+            SpeakerEditor(names: document.speakers) { names in
+                let file = try document.rename(to: names)
+                library.meetingTranscripts[recording.url] = file
+                library.onSpeakersChanged?(recording.url, names)
+            }
+        }
         .onAppear {
             library.refresh()
             if selected == nil { library.selectedURL = library.recordings.first?.url }

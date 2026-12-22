@@ -21,6 +21,8 @@ final class Transcriber {
         let duration: Double
         let text: String
         var speaker: String? = nil
+        var language: String? = nil
+        var confidence: Double = 0.5
     }
     /// The finished transcription, returned in-memory — nothing is written to
     /// disk unless the caller chooses to save it. `words` are timed against the
@@ -57,15 +59,13 @@ final class Transcriber {
     /// than fail deep inside afconvert/AVAssetExportSession with a raw code.
     private static let minFreeBytesToTranscribe: Int64 = 1 * 1024 * 1024 * 1024   // 1 GB
 
-    /// Transcribe any video or audio file in a specific `locale` (the spoken
-    /// language — NOT the Mac's UI language). Using the wrong language model turns
-    /// speech into phonetic garbage, so the caller must pass the audio's language.
+    /// A nil locale detects changes throughout the file, independently per track.
     /// `vocabulary` is a list of proper nouns / jargon the recognizer should be
     /// biased toward — names it has no other way to know (a person, a brand, an
     /// org) otherwise get guessed phonetically and come out differently every time.
     /// `progress` is a 0…1 fraction; `status` reports one-off states like a download.
     func transcribe(_ mediaURL: URL,
-                    locale: Locale,
+                    locale: Locale? = nil,
                     vocabulary: [String] = [],
                     progress: @escaping (Double) -> Void,
                     status: @escaping (String) -> Void = { _ in }) async throws -> Transcript {
@@ -102,10 +102,10 @@ final class Transcriber {
                         status: { status($0.isEmpty ? "Transcribing \(speaker)…" : $0) })
                     let start = range.start.seconds
                     var cues = Self.wordCues(result.words)
-                    if cues.isEmpty && !result.text.isEmpty { cues = [(0, range.duration.seconds, result.text)] }
+                    if cues.isEmpty && !result.text.isEmpty { cues = [(0, range.duration.seconds, result.text, nil)] }
                     for cue in cues {
                         lines.append(Segment(start: start + cue.start, duration: cue.end - cue.start,
-                                             text: cue.text, speaker: speaker))
+                                             text: cue.text, speaker: speaker, language: cue.language))
                     }
                 }
                 return Self.meetingTranscript(lines)
@@ -123,24 +123,67 @@ final class Transcriber {
         let lines = segments.sorted { $0.start < $1.start }
         let cues = lines.map { segment in
             (start: segment.start, end: segment.start + segment.duration,
-             text: (segment.speaker.map { $0 + ": " } ?? "") + segment.text)
+             text: (segment.speaker.map { $0 + ": " } ?? "") + segment.text, language: segment.language)
         }
         return Transcript(text: cues.map(\.text).joined(separator: "\n"), words: lines, srt: srt(cues: cues))
     }
 
-    private func recognizeFile(_ mediaURL: URL, locale: Locale, vocabulary: [String],
+    private func recognizeFile(_ mediaURL: URL, locale: Locale?, vocabulary: [String],
                                progress: @escaping (Double) -> Void, status: @escaping (String) -> Void) async throws -> Transcript {
-        if #available(macOS 26, *) {
-            return try await transcribeModern(mediaURL, locale: locale, vocabulary: vocabulary,
-                                              progress: progress, status: status)
+        let languages: [Locale]
+        let preferred = Locale.preferredLanguages.map(Locale.init(identifier:))
+        if let locale {
+            languages = [locale]
+        } else if #available(macOS 26, *) {
+            languages = await Self.candidates(preferred: preferred, installed: SpeechTranscriber.installedLocales,
+                                              supported: SpeechTranscriber.supportedLocales)
         } else {
-            return try await transcribeLegacy(mediaURL, locale: locale, vocabulary: vocabulary, progress: progress)
+            guard await Self.requestAuthorization() else { throw TranscribeError.notAuthorized }
+            let local = Self.supportedLocales().filter { SFSpeechRecognizer(locale: $0)?.supportsOnDeviceRecognition == true }
+            languages = Self.candidates(preferred: preferred, installed: local, supported: local)
         }
+        guard !languages.isEmpty else { throw TranscribeError.recognizerUnavailable }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("MangoSpeech-\(UUID())")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: folder) }
+        var passes: [Transcript] = []
+        var failure: Error?
+        for (index, language) in languages.enumerated() {
+            try Task.checkCancellation()
+            let report: (Double) -> Void = { progress((Double(index) + $0) / Double(languages.count)) }
+            do {
+                let pass: Transcript
+                if #available(macOS 26, *) {
+                    pass = try await transcribeModern(mediaURL, locale: language, vocabulary: vocabulary,
+                                                       folder: folder, progress: report, status: status)
+                } else {
+                    pass = try await transcribeLegacy(mediaURL, locale: language, vocabulary: vocabulary, progress: report)
+                }
+                let code = language.language.languageCode?.identifier
+                let words = pass.words.map { word in
+                    var tagged = word
+                    tagged.language = code
+                    return tagged
+                }
+                passes.append(Transcript(text: pass.text, words: words, srt: pass.srt))
+            } catch {
+                if Task.isCancelled || (error as? TranscribeError)?.isCancelled == true { throw TranscribeError.cancelled }
+                guard locale == nil else { throw error }
+                failure = error
+                status("")
+                Log.write("TRANSCRIBE skipped unavailable model \(language.identifier)")
+            }
+            report(1)
+        }
+        try Task.checkCancellation()
+        guard !passes.isEmpty else { throw failure ?? TranscribeError.recognizerUnavailable }
+        return try await Self.multilingual(passes)
     }
 
     /// Free bytes on the volume backing the temp directory, where extracted /
     /// resampled audio is staged during transcription.
-    private static func freeDiskBytes() -> Int64 {
+    nonisolated private static func freeDiskBytes() -> Int64 {
         let url = FileManager.default.temporaryDirectory
         if let v = try? url.resourceValues(forKeys: [.volumeAvailableCapacityKey]),
            let bytes = v.volumeAvailableCapacity {
@@ -166,6 +209,7 @@ final class Transcriber {
     private func transcribeModern(_ mediaURL: URL,
                                   locale: Locale,
                                   vocabulary: [String],
+                                  folder: URL,
                                   progress: @escaping (Double) -> Void,
                                   status: @escaping (String) -> Void) async throws -> Transcript {
         // 1. Resolve a locale the on-device transcriber can actually handle.
@@ -181,7 +225,7 @@ final class Transcriber {
         let transcriber = SpeechTranscriber(locale: locale,
                                             transcriptionOptions: [],
                                             reportingOptions: [],
-                                            attributeOptions: [.audioTimeRange])
+                                            attributeOptions: [.audioTimeRange, .transcriptionConfidence])
 
         // 2. Make sure the model is on disk. This is the ONLY networked step, and
         //    only the very first time for a given language.
@@ -202,16 +246,6 @@ final class Transcriber {
         let duration = try await asset.load(.duration).seconds
         guard duration.isFinite, duration > 0 else { throw TranscribeError.noAudioTrack }
 
-        let tmpDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("MangoLoom-STT-\(UUID().uuidString)", isDirectory: true)
-        try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tmpDir) }
-        let rawURL = tmpDir.appendingPathComponent("audio.m4a")
-        try await Self.exportAudio(from: mediaURL,
-                                   range: CMTimeRange(start: .zero,
-                                                      duration: CMTime(seconds: duration, preferredTimescale: 600)),
-                                   to: rawURL)
-
         // 4. Convert to the analyzer's preferred format (typically 16 kHz mono).
         //    CRITICAL: analyzeSequence(from:) does NOT resample or downmix — feed
         //    it 48 kHz stereo and it silently returns zero results. So convert the
@@ -224,8 +258,19 @@ final class Transcriber {
         }
         let targetFormat = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber])
             ?? AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!
-        let audioURL = tmpDir.appendingPathComponent("audio-analyzer.wav")
-        try Self.convertAudio(rawURL, to: audioURL, format: targetFormat, fallback: mediaURL)
+        // Reuse the decoded recording across models with the same input format.
+        let audioURL = folder.appendingPathComponent("\(targetFormat.sampleRate)-\(targetFormat.channelCount).wav")
+        if !FileManager.default.fileExists(atPath: audioURL.path) {
+            let rawURL = folder.appendingPathComponent("audio.m4a")
+            let range = CMTimeRange(start: .zero, duration: CMTime(seconds: duration, preferredTimescale: 600))
+            try await Self.exportAudio(from: mediaURL, range: range, to: rawURL)
+            let prepared = folder.appendingPathComponent("preparing.wav")
+            try await Task.detached(priority: .utility) {
+                try Self.convertAudio(rawURL, to: prepared, format: targetFormat, fallback: mediaURL)
+            }.value
+            try Task.checkCancellation()
+            try FileManager.default.moveItem(at: prepared, to: audioURL)
+        }
 
         let audioFile = try AVAudioFile(forReading: audioURL)
 
@@ -267,7 +312,7 @@ final class Transcriber {
         let fullText = segments.map(\.text).joined(separator: " ")
             .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let cues = segments.map { (start: $0.start, end: $0.start + max($0.duration, 0.5), text: $0.text) }
+        let cues = segments.map { (start: $0.start, end: $0.start + max($0.duration, 0.5), text: $0.text, language: $0.language) }
         Log.write("TRANSCRIBE(modern) ok — \(segments.count) segments, locale=\(locale.identifier(.bcp47))")
         return Transcript(text: fullText, words: words, srt: Self.srt(cues: cues))
     }
@@ -314,8 +359,7 @@ final class Transcriber {
         if let lang, let byLang = supported.first(where: { $0.language.languageCode?.identifier == lang }) {
             return byLang
         }
-        // Last resort: English, else whatever the system offers.
-        return supported.first(where: { $0.language.languageCode?.identifier == "en" }) ?? supported.first
+        return nil
     }
 
     /// Split one final result into timed words using the per-run `audioTimeRange`.
@@ -330,13 +374,14 @@ final class Transcriber {
             guard !piece.isEmpty else { continue }
             let isPunctuation = piece.unicodeScalars.allSatisfy { CharacterSet.punctuationCharacters.contains($0) }
             if isPunctuation, let last = words.popLast() {
-                words.append(Segment(start: last.start, duration: last.duration, text: last.text + piece))
+                words.append(Segment(start: last.start, duration: last.duration, text: last.text + piece, confidence: last.confidence))
             } else if let r = run.audioTimeRange, r.start.seconds.isFinite {
                 words.append(Segment(start: r.start.seconds, duration: max(0, r.duration.seconds),
-                                     text: untimed.isEmpty ? piece : untimed + " " + piece))
+                                     text: untimed.isEmpty ? piece : untimed + " " + piece,
+                                     confidence: Double(run.transcriptionConfidence ?? 0.5)))
                 untimed = ""
             } else if let last = words.popLast() {
-                words.append(Segment(start: last.start, duration: last.duration, text: last.text + " " + piece))
+                words.append(Segment(start: last.start, duration: last.duration, text: last.text + " " + piece, confidence: last.confidence))
             } else {
                 untimed += untimed.isEmpty ? piece : " " + piece
             }
@@ -349,7 +394,7 @@ final class Transcriber {
             return plain.enumerated().map { Segment(start: start + Double($0.offset) * step, duration: step, text: $0.element) }
         }
         if !untimed.isEmpty, let last = words.popLast() {
-            words.append(Segment(start: last.start, duration: last.duration, text: last.text + " " + untimed))
+            words.append(Segment(start: last.start, duration: last.duration, text: last.text + " " + untimed, confidence: last.confidence))
         }
         return words
     }
@@ -416,7 +461,7 @@ final class Transcriber {
                 if !best.formattedString.isEmpty { pieces.append(best.formattedString) }
                 for seg in best.segments {
                     segments.append(Segment(start: start + seg.timestamp,
-                                            duration: seg.duration, text: seg.substring))
+                                            duration: seg.duration, text: seg.substring, confidence: Double(seg.confidence)))
                 }
             } catch {
                 // A silent or unreadable chunk shouldn't kill the whole transcript.
@@ -494,7 +539,7 @@ final class Transcriber {
     /// `afconvert` can't open Opus-in-.m4a at all ("Couldn't open input file")
     /// even though it decodes the very same audio fine straight from the
     /// original `.ogg`/`.opus` source — so retry there instead of failing.
-    private static func convertAudio(_ input: URL, to output: URL, format: AVAudioFormat, fallback: URL? = nil) throws {
+    nonisolated private static func convertAudio(_ input: URL, to output: URL, format: AVAudioFormat, fallback: URL? = nil) throws {
         do {
             try runAfconvert(input, to: output, format: format)
         } catch {
@@ -504,7 +549,7 @@ final class Transcriber {
         }
     }
 
-    private static func runAfconvert(_ input: URL, to output: URL, format: AVAudioFormat) throws {
+    nonisolated private static func runAfconvert(_ input: URL, to output: URL, format: AVAudioFormat) throws {
         try? FileManager.default.removeItem(at: output)
         let sampleRate = Int(format.sampleRate.rounded())
         let channels = max(1, Int(format.channelCount))
@@ -513,8 +558,8 @@ final class Transcriber {
         // -f WAVE -d LEI16@<rate> -c <channels>  → little-endian 16-bit PCM WAV
         proc.arguments = ["-f", "WAVE", "-d", "LEI16@\(sampleRate)", "-c", "\(channels)",
                           input.path, output.path]
-        proc.standardOutput = Pipe()
-        proc.standardError = Pipe()
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
         try proc.run()
         proc.waitUntilExit()
         guard proc.terminationStatus == 0,
@@ -526,28 +571,28 @@ final class Transcriber {
         }
     }
 
-    /// Group word-level segments (legacy recognizer) into readable subtitle cues
-    /// by short pauses or every ~12 words.
-    private static func wordCues(_ segments: [Segment]) -> [(start: Double, end: Double, text: String)] {
-        var cues: [(start: Double, end: Double, text: String)] = []
+    /// Group word-level segments into readable subtitle cues
+    /// by language, sentence endings, short pauses or every 15 words.
+    nonisolated static func wordCues(_ segments: [Segment]) -> [(start: Double, end: Double, text: String, language: String?)] {
+        var cues: [(start: Double, end: Double, text: String, language: String?)] = []
         var words: [Segment] = []
         func flush() {
             guard let first = words.first, let last = words.last else { return }
             cues.append((first.start, last.start + last.duration,
-                         words.map { $0.text }.joined(separator: " ")))
+                         words.map { $0.text }.joined(separator: " "), first.language))
             words = []
         }
         for seg in segments {
-            if let last = words.last, seg.start - (last.start + last.duration) > 0.8 { flush() }
+            if let last = words.last, last.language != seg.language || seg.start - (last.start + last.duration) > 0.8 { flush() }
             words.append(seg)
-            if words.count >= 12 { flush() }
+            if words.count >= 15 || ".!?。！？".contains(seg.text.last ?? " ") { flush() }
         }
         flush()
         return cues
     }
 
     /// Emit SubRip (.srt) from ready-made cues.
-    private static func srt(cues: [(start: Double, end: Double, text: String)]) -> String {
+    nonisolated static func srt(cues: [(start: Double, end: Double, text: String, language: String?)]) -> String {
         func stamp(_ t: Double) -> String {
             let ms = max(0, Int((t * 1000).rounded()))
             return String(format: "%02d:%02d:%02d,%03d",

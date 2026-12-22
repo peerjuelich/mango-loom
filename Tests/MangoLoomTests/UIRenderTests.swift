@@ -115,12 +115,23 @@ final class UIRenderTests: XCTestCase {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let transcript = TranscribeModel()
         transcript.fileName = "Mango Loom recording"
-        transcript.availableLocales = [transcript.selectedLocale]
+        transcript.availableLocales = [.current]
         transcript.rawTranscript = "The quick brown fox jumps over the lazy dog."
         transcript.rawSubtitles = "1\n00:00:00,000 --> 00:00:03,000\nThe quick brown fox jumps over the lazy dog.\n\n"
         transcript.rebuildTranscript()
         transcript.phase = .done
         try await render(TranscribePane(model: transcript).frame(width: 560, height: 480), "8-transcript", dir)
+        let meeting = Transcriber.meetingTranscript([
+            .init(start: 0, duration: 3, text: "Wir fahren morgen nach Berlin.", speaker: "You", language: "de"),
+            .init(start: 2, duration: 3, text: "I’ll book the tickets.", speaker: "Call", language: "en")
+        ])
+        transcript.rawWords = meeting.words
+        transcript.rawSubtitles = meeting.srt
+        transcript.rawTranscript = meeting.text
+        transcript.includeTimestamps = true
+        transcript.setSpeakers(.init(you: "Sam", call: "Éva"))
+        try await render(TranscribePane(model: transcript).frame(width: 560, height: 480), "14-speakers", dir)
+        try await render(SpeakerEditor(names: transcript.speakers) { _ in }, "15-names", dir)
         let m = AppModel()
         m.cameras = [.init(id: "demo", name: "Test camera")]
         m.selectedCameraID = "demo"

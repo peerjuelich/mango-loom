@@ -158,6 +158,7 @@ final class QuickRecordTests: XCTestCase {
         XCTAssertLessThan(local.start, caller.start + caller.duration)
         XCTAssertLessThan(caller.start, local.start + local.duration)
         XCTAssertTrue(t.srt.contains("Call:") && t.srt.contains("You:"))
+        defer { MeetingDocument(movie).forget() }
         let file = try TranscribeModel.saveMeetingTranscript(t, for: movie, corrections: "London = Berlin")
         let text = try String(contentsOf: file, encoding: .utf8)
         XCTAssertTrue(text.contains("You:") && text.contains("Call:") && text.contains("Berlin"))

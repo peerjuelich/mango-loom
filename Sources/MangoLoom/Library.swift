@@ -62,6 +62,7 @@ final class LibraryModel: ObservableObject {
     @Published var meetingTranscripts: [URL: URL] = [:]
 
     // Wired by AppDelegate.
+    var onSpeakersChanged: ((URL, MeetingSpeakers) -> Void)?
     var onReveal: ((URL) -> Void)?
     var onPlay: ((URL) -> Void)?
     var onSaveToDownloads: ((URL) -> Void)?
@@ -100,7 +101,7 @@ final class LibraryModel: ObservableObject {
         meetingStatus = meetingStatus.filter { valid.contains($0.key) }
         meetingTranscripts = meetingTranscripts.filter { valid.contains($0.key) && fm.fileExists(atPath: $0.value.path) }
         for item in recordings where meetingStatus[item.url] == nil {
-            let file = TranscribeModel.meetingTranscriptURL(for: item.url)
+            let file = MeetingDocument(item.url).file
             if fm.fileExists(atPath: file.path) {
                 meetingTranscripts[item.url] = file
                 meetingStatus[item.url] = "Meeting transcript saved in Downloads."

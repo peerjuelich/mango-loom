@@ -44,11 +44,26 @@ The original movie keeps two audio tracks. **You** comes from your microphone.
 notifications. Everyone on the far end shares that label. Both tracks can
 contain speech at the same time.
 
-After saving, Mango Loom transcribes each track on your Mac using the language,
-vocabulary and corrections in **Transcribe**. Check progress in **Library**.
-A timestamped `.transcript.txt` file appears beside the movie in Downloads.
-To change the language and try again, transcribe the original movie.
-MP4 and shared copies combine both tracks for playback.
+After saving, Mango Loom transcribes each track independently. Check progress
+in **Library**. A timestamped `.transcript.txt` file appears beside the movie.
+Choose **Name speakers…** in Library or Transcribe to replace **You** and
+**Call** for that recording. Changes apply to the saved transcript and future
+text and SRT exports. If the text file has been edited outside the app, Mango
+Loom saves a separate copy. MP4 and shared copies mix both sides for playback.
+Use the original meeting movie to keep the speakers separate.
+
+### Automatic transcription
+
+Drop a file into **Transcribe** or click **Transcribe** in Library. Automatic
+mode compares timed speech recognition results across languages and can
+switch during a sentence. Audio stays on your Mac. It considers installed
+Apple speech models, plus supported Mac preferred languages and English on
+macOS 26 or later. The first run may download models. More models take
+longer, and short phrases, noise and accents can lead to incorrect switches.
+
+If a language is missing, choose it for a single **Re-transcribe** pass to
+request its model on macOS 26 or later. New recordings always start in
+Automatic. **Names & jargon** and **Auto-corrections** apply to meetings too.
 
 ### Library and sharing
 
